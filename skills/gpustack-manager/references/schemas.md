@@ -1,8 +1,9 @@
-# GPUStack v2.2.3 核心 schema 与枚举（schemas）
+# GPUStack 核心 schema 与枚举（schemas）
 
 **何时读这个文件**：拿到响应 JSON 要解释字段含义、判断字段必填/可空、或需要某个枚举的合法取值时。
 覆盖 ModelPublic / ModelCreate / ModelUpdate / ModelInstancePublic / ModelInstanceCreate / WorkerPublic / GPUDevicePublic / ModelRoutePublic / ModelRouteTargetPublic，以及 17 个枚举 + 实例状态机。
-来源标注：`[openapi]` = 从 `/tmp/gpustack202-openapi.json` 的 `components.schemas` 解析；`[实测]` = 真实 v2.2.3 实例（`<host>`）只读响应验证。
+来源标注：`[openapi]` = 从 `/openapi.json` 的 `components.schemas` 解析；`[实测]` = 真实实例只读响应验证。
+版本覆盖：v2.2.0 / v2.2.3 / **v2.3.1**（`components.schemas` 从 278 增至 **451** 个，新增集中在 Cache Services / PD Modes / Topology / Revisions / GPU Instance Types 五块；v2.3.1 增量本体在 §3.10）。
 配套文件：`endpoints.md`（路径）、`pitfalls.md`（踩坑）、`curl.md`（片段）。
 
 ## 3. 核心 schema 摘要
@@ -189,4 +190,79 @@ PENDING → ANALYZING → SCHEDULED → INITIALIZING → DOWNLOADING → STARTIN
 
 ---
 
-**统计**：本文件覆盖 10 个核心 schema 摘要 + 17 个枚举 + 1 张实例状态机。
+## 3.10 【v2.3.1 新增】核心 schema
+
+v2.3.1 的 `components.schemas` 从 278 增至 451（+173）。新增里真正会被日常用到的只有下面这几个；其余（Cache Services / PD Modes / GPU Instance Type 细化）在默认部署上端点不可用（见 `pitfalls.md` §5.27），此处只记字段结构备查。
+
+### 3.10.1 ModelRevisionSummary / ModelRevisionPublic
+
+`GET /v2/models/{id}/revisions` 返回 `ModelRevisionSummary`（无 `spec`，列表轻量）：
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `id` | int | ✅ | revision 主键 |
+| `model_id` | int | ✅ | 所属模型 |
+| `revision` | int | ✅ | 版本号（从 1 递增） |
+| `created_at` | str | ✅ | 创建时间 |
+| `created_by` | int\|null | — | 操作者 |
+
+`GET /v2/models/{id}/revisions/{revision}` 返回 `ModelRevisionPublic`，多一个 **`spec`（object，必填）** = 当时的完整模型定义快照（含 `replicas`）。`[openapi]` `[实测]`
+
+### 3.10.2 ModelRollbackRequest / ModelRollbackPreview
+
+| schema | 字段 | 说明 |
+|---|---|---|
+| `ModelRollbackRequest` | `target_revision`（int，**唯一必填**） | 回滚目标版本 |
+| `ModelRollbackPreview` | `current_revision` / `target_revision` / `current` / `desired` / `changes` / `changed`（全必填） | 回滚预演结果：`changes` 是字段级差异列表，`changed=false` 表示无实际变化 |
+
+### 3.10.3 ModelRestartResult
+
+`POST /v2/models/{id}/restart` 返回，必填 `completed` / `phase` / `spec_digest` / `restarted`；另有 `accepted` / `record_deleted` / `runtime_termination_confirmed` / `observe_url` / `deleted_instances` / `message`。`[openapi]`
+
+注意 `spec_digest`：重启会按当前 spec 重算摘要，digest 变了说明 spec 也被改过（不只是重启）。
+
+### 3.10.4 ModelCacheMetricsPublic
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `available` | bool | **判空要看这个**，不是看 `instances` |
+| `reason` | str\|null | `available=false` 时的原因，如 `The deployment does not use a shared cache service` |
+| `window` | int\|null | 统计窗口（秒） |
+| `instances` | array | 各实例缓存指标 |
+
+无共享缓存时整体返回 `{"available":false,"reason":"...","window":null,"instances":[]}`——**2xx 正常返回**，不是错误。`[openapi]` `[实测]`
+
+### 3.10.5 WorkerLabelOption / WorkerLabelsUpdate
+
+| schema | 字段 | 说明 |
+|---|---|---|
+| `WorkerLabelOption` | `key`（str，✅）、`values`（array，✅） | `GET /v2/workers/label-options` 的返回项：集群内已有标签键及可选值 |
+| `WorkerLabelsUpdate` | `worker_ids`（array，✅）、`labels`（object，✅） | `POST /v2/workers/labels` 的 body：批量给多个 worker 打标签 |
+
+`WorkerPublic` 自 v2.3.1 起新增 `labels` 字段，默认值 `{"os":"linux","arch":"amd64","worker-name":"<name>"}` `[实测]`。
+
+### 3.10.6 TopologyViewPublic（集群拓扑）
+
+必填 `vocabulary` / `layers` / `workers` / `tree`；可选 `total_workers` / `unclassified_workers` / `suggestions`。
+
+- `vocabulary`（`VocabularyPublic`）= 拓扑**词表**：`fields`（如 Zone / Rack 的层级定义）+ `known_keys`（现有标签键，含 `vendor` / `fits` / `note`）
+- `tree`（`TopologyDomainPublic`）= 实际拓扑树
+- `unclassified_workers` > 0 说明有 worker 没打拓扑标签，拓扑感知调度不会用到它们
+
+常见 `known_keys`：`topology.gpustack.ai/accelerator-domain`（NVLink/HCCS/UB 域，需手工填）、`nvidia.com/gpu.clique`（驱动写入）、`network.topology.nvidia.com/accelerator`、`accelerator.topograph.run/domain`。`[openapi]` `[实测]`
+
+### 3.10.7 未启用的新能力（只备查，端点默认 404）
+
+| schema | 用途 |
+|---|---|
+| `CacheServicePublic` / `CacheServiceConfig` / `CacheProvider*` | KV cache 分层服务（provider_name / worker_selector / config / healthy / restart_on_error） |
+| `PDMode` | PD 分离模式（name / backends / gpu_filters / transport / roles / cache_services / router / kv_lease / transfer_metrics / pairing） |
+| `GPUInstanceTypeAccelerator*` / `GPUAggregatedInstanceTypeFlavorPublic` | GPU 云主机规格细化（按 accelerator 切片） |
+| `UsageExportRequest` / `UsageExportSheet` / `UsageExportEstimateResponse` | 用量导出（`start_date`+`end_date` 必填，可多 sheet 分表） |
+| `DeploymentExportRequest` / `DeploymentImportRequest` / `DeploymentImportResult` | 模型定义导入导出（按 `ids` + `cluster_id` 选范围） |
+
+> `UsageExportRequest` 与 `DeploymentExportRequest` 对应的 `/v2/usage/*/export` 与 `/v2/models/export|import` **运行时可用**；`CacheService*` / `PDMode` 对应端点不可用。
+
+---
+
+**统计**：本文件覆盖 10 个核心 schema 摘要 + 7 组 v2.3.1 新增 schema + 17 个枚举 + 1 张实例状态机。

@@ -1,6 +1,6 @@
 # gpustack-manager
 
-GPUStack 集群管理 Agent Skill（v2.2.3 实测沉淀）：模型部署 / 启停 / 扩缩容、实例日志排障、worker 维护、GPU 资源查询、OpenAI 兼容推理冒烟。
+GPUStack 集群管理 Agent Skill（**v2.3.1 为当前基线**，兼容 v2.2.x 实测沉淀）：模型部署 / 启停 / 扩缩容 / 重启 / 版本回滚、实例日志排障、worker 维护与标签拓扑、GPU 资源查询、OpenAI 兼容推理冒烟。
 
 配套一个**仅用 Python 标准库**的 CLI：`skills/gpustack-manager/scripts/gpustack.py`，零安装、零依赖，Agent 直接 `python3` 调用即可。
 
@@ -10,7 +10,8 @@ GPUStack 集群管理 Agent Skill（v2.2.3 实测沉淀）：模型部署 / 启�
 
 GPUStack 的 Web UI 够用，但 Agent 需要的是**可脚本化、可断言、可回读**的操作面：
 
-- 官方 API 有 133 个 path / 190 个 operation，Agent 每次现查文档成本高、且踩坑（`cluster_id` 不传直接 500、`*/dashboard` 返回 302 不是 JSON、`sort_by` 传错字段 422）
+- 官方 API 有 **203 path / 271 operation / 41 tag**，Agent 每次现查文档成本高、且踩坑（`cluster_id` 不传直接 500、`*/dashboard` 返回 302 不是 JSON、`sort_by` 传错字段 422）
+- **声明了 ≠ 能用**：约 70 个 operation（Cache Services、PD Modes、Benchmark proxy 等）在某版本挂进 spec 但默认部署上路由根本没挂，请求返回 `{"detail":"Not Found"}`——文档里给你运行时可用性总表，省掉一轮排查
 - 启停模型不是 `POST /stop`，而是 `PUT /v2/models/{id}` 改 `replicas`，且必须回填 `source` + `name`
 - 列表默认 `perPage=100` 会静默截断
 
@@ -46,7 +47,7 @@ CLI 自带在 skill 目录里（安装 skill 即得到）：`skills/gpustack-man
 同时给两种时以账号密码为准。优先级：命令行参数 > 环境变量 > 配置文件 > 默认值。
 
 ```bash
-export GPUSTACK_BASE_URL=http://192.168.0.202   # 不要带 /v1
+export GPUSTACK_BASE_URL=http://192.168.0.21:19980   # 不要带 /v1
 export GPUSTACK_USERNAME=admin
 export GPUSTACK_PASSWORD='***'                  # 千万别硬编码进脚本/仓库
 ```
@@ -54,7 +55,7 @@ export GPUSTACK_PASSWORD='***'                  # 千万别硬编码进脚本/�
 或写 `~/.gpustack/config.json`（`chmod 600`）：
 
 ```json
-{ "base_url": "http://192.168.0.202", "username": "admin", "password": "***", "api_key": "gpustack_xxxxxxxx_yyyy" }
+{ "base_url": "http://192.168.0.21:19980", "username": "admin", "password": "***", "api_key": "gpustack_xxxxxxxx_yyyy" }
 ```
 
 ## 快速开始
@@ -67,24 +68,29 @@ python3 skills/gpustack-manager/scripts/gpustack.py workers list           # wor
 python3 skills/gpustack-manager/scripts/gpustack.py gpus list              # GPU 型号/显存/已分配
 ```
 
-真实输出（对 v2.2.3 实例实测）：
+真实输出（对 v2.3.1 实例实测）：
 
 ```text
 $ python3 skills/gpustack-manager/scripts/gpustack.py models list
-ID  名称             副本(ready/total)  后端  来源        状态
---  ---------------  -----------------  ----  ----------  -------
-2   qwen35-9b-local  0/0                vLLM  local_path  stopped
-5   bge-m3-local     1/1                vLLM  local_path  ready
+ID  名称                                 副本(ready/total)  后端                     来源        状态
+--  -----------------------------------  -----------------  -----------------------  ----------  -------
+1   hy-mt1.5-7b-fp8                      1/1                vLLM                     local_path  ready
+3   qwen3.5-9b                           0/0                vLLM                     local_path  stopped
+8   bge-m3                               2/2                bge-custom               local_path  ready
+59  speaker-diarization-community-1      1/1                Custom                   local_path  ready
 
 $ python3 skills/gpustack-manager/scripts/gpustack.py instances list
-ID  模型          状态     worker        IP             端口   PID
---  ------------  -------  ------------  -------------  -----  ----
-4   bge-m3-local  running  b09881df3af9  192.168.0.202  40059  2553
+ID   模型               状态     worker               IP             端口   PID
+---  -----------------  -------  -------------------  -------------  -----  -------
+445  qwen3-reranker-4b   running  fk-gpu-server2       192.168.0.201  40021  2138369
+487  bge-reranker-v2-m3  running  gpustack-worker-204  192.168.0.204  40011  360
 
-$ python3 skills/gpustack-manager/scripts/gpustack.py routes list
-ID  名称             targets  ready_targets  访问策略
---  ---------------  -------  -------------  --------
-2   bge-m3-local     1        1              authed
+$ python3 skills/gpustack-manager/scripts/gpustack.py backends list
+ID  后端                              默认版本  内置  状态  描述
+--  --------------------------------  --------  ----  ----  ----
+1   vLLM                              0.33.0    是    启用  -
+2   SGLang                            0.5.23    是    启用  -
+8   bge-custom                                  否    启用  -
 ```
 
 任何命令加 `--json` 输出原始 API JSON，可直接接 `jq`：
@@ -96,12 +102,13 @@ python3 skills/gpustack-manager/scripts/gpustack.py --json models list | jq -r '
 ## 常用操作
 
 ```bash
-# 停止 / 启动 / 扩缩容（本质是把 replicas 改到目标值）
+# 停止 / 启动 / 扩缩容（本质是把 replicas 改到目标值）；v2.3.1 另有 restart 与 rollback
+python3 skills/gpustack-manager/scripts/gpustack.py raw POST /v2/models/1/restart
 python3 skills/gpustack-manager/scripts/gpustack.py models stop  qwen35-9b-local
 python3 skills/gpustack-manager/scripts/gpustack.py models start qwen35-9b-local
 python3 skills/gpustack-manager/scripts/gpustack.py models scale qwen35-9b-local -r 3
 
-# 从本地目录部署（路径必须在 worker 容器内可见）
+# 从本地目录部署（路径必须在 worker 容器内可见；--backend-version 不传就取 default_version）
 python3 skills/gpustack-manager/scripts/gpustack.py models create \
   --name qwen35-9b-local --source local_path \
   --local-path /mnt/models/Qwen3.5-9B --backend vLLM --replicas 1
@@ -133,7 +140,7 @@ python3 skills/gpustack-manager/scripts/gpustack.py raw GET /v2/model-instances 
 | 命令 | 说明 |
 |---|---|
 | `health` | `/healthz` `/readyz` `/version` 汇总 |
-| `models list/get/start/stop/scale/create/delete` | 模型生命周期（delete 必须 `--yes`） |
+| `models list/get/start/stop/scale/create/delete` | 模型生命周期（delete 必须 `--yes`）；重启/回滚走 `raw POST /v2/models/{id}/{restart,rollback}` |
 | `instances list/logs` | 实例状态与流式日志 |
 | `workers list/get/maintenance/dashboard` | worker 管理（维护模式影响调度） |
 | `gpus list` | GPU 设备与显存 |
@@ -146,7 +153,7 @@ python3 skills/gpustack-manager/scripts/gpustack.py raw GET /v2/model-instances 
 | `routes list/get/create/delete` | 模型路由（**/v1 推理的前提**，delete 需 `--yes`） |
 | `benchmarks list/get/logs/create/state/delete` | 压测任务（create 会真实打流量，stop/delete 需 `--yes`） |
 | `chat` / `embeddings` | OpenAI 兼容接口冒烟 |
-| `raw` | 任意方法/路径逃生口 |
+| `raw` | 任意方法/路径逃生口（v2.3.1 新端点：revisions / rollback / topology / labels 都用它） |
 
 ## 实测踩到的坑（详见 `skills/gpustack-manager/SKILL.md`）
 
@@ -160,6 +167,11 @@ python3 skills/gpustack-manager/scripts/gpustack.py raw GET /v2/model-instances 
 6. **`ModelPublic` 没有 `state` 字段**，状态得由 `replicas/ready_replicas` 推导
 7. **启停的 PUT 只发 `{source,name,replicas}` 会 422**：`local_path must be provided when source is 'local_path'`，必须带上 source 对应的定位字段
 8. **`instances logs` 的 `tail` 按日志块计**（`tail=3` ≈ 30 行），不是行数
+9. **【v2.3.1】OpenAPI 声明 ≠ 运行时可用**：约 70 个 operation（Cache Services 整套、PD Modes、Benchmark inference proxy、Source Probe 等）在默认部署上路由没挂，返回 `{"detail":"Not Found"}`；而资源不存在返回的是 `{"error":{"message":"Model not found"}}`——**两种 404 形态可精确区分**，别一律当版本不兼容
+10. **【v2.3.1】探模板端点必须用真实存在的资源 id**：用错 id 会把「路由存在但资源不存在」误判成「路由不存在」
+11. **【v2.3.1】回滚会连 `replicas` 一起改回**：`rollback` 整体切换 spec，而 `replicas` 就在 spec 里；执行前先 `rollback-preview` 看 `changes`
+12. **【v2.3.1】`logs/download` 返回 ZIP 不是文本**（`PK\x03\x04`，必须 `-o file.zip`）；`cache-metrics` 在未接共享缓存时返回 2xx + `{"available":false}`，判空要看 `available` 而不是 `instances.length`
+13. **【v2.3.1】内置后端版本变了**：vLLM `0.25.1` → `0.33.0`，别硬编码 `--backend-version`；`backend_name` 也已是自由字符串（`bge-custom`、`pyannote-diarization:1.0.1-custom` 等自定义后端）
 
 ## 安全说明
 
@@ -176,7 +188,8 @@ gpustack-manager/
 ├── skills/gpustack-manager/
 │   ├── SKILL.md                       # 中文入口（Agent 每次必读，≤500 行）
 │   ├── references/                    # 按需加载
-│   │   ├── endpoints.md               #   端点地图（190 个 operation）
+│   │   ├── endpoints.md               #   调用约定 + 高频速查 + 运行时可用性总表
+│   │   ├── endpoints-tags.md          #   端点全表（271 个 operation，按 41 个 tag）
 │   │   ├── schemas.md                 #   对象字段 / 枚举
 │   │   ├── pitfalls.md                #   实测坑全集（排障前必读）
 │   │   └── curl.md                    #   手写 curl/jq 片段
@@ -190,9 +203,10 @@ gpustack-manager/
 
 ## 环境与验证
 
-- 目标实例：GPUStack `v2.2.3`（Docker provider，NVIDIA L40 48GB，Ubuntu 24.04 容器 all-in-one）
-- 文档中带 `[实测]` 标记的结论均在该实例上跑过；`[openapi]` 来自 `http://<host>/openapi.json`
-- 支持的版本下限未做逐版本验证：`/v2/*` 管理面是 v2.x 引入，更早版本只有 `/v1`
+- **当前基线**：GPUStack `v2.3.1`（git `458030e`，`192.168.0.21:19980`）——3 集群（Docker + Kubernetes）/ 4 worker / 26 GPU / 36 模型 / 28 实例
+- 历史基线：`v2.2.3`（`192.168.0.202`，Docker，NVIDIA L40 48GB）、`v2.2.1` / `v2.2.0`（自定义后端、多用户归属过滤等结论）
+- 文档中带 `[实测]` 的结论均在对应实例跑过；`[openapi]` 来自 `http://<host>/openapi.json`（注意是**根路径**，`/v2/openapi.json` 是 404）
+- 版本跨度：`/v2/*` 管理面是 v2.x 引入，更早版本只有 `/v1`；2.2.3 → 2.3.1 全为新增，同一套 CLI 双版本可用
 
 ## License
 

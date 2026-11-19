@@ -1,16 +1,20 @@
 ---
 name: gpustack-manager-en
-description: "GPUStack v2.2.x cluster operations and inference-service management: inspect clusters/workers/GPUs, deploy models (HuggingFace, ModelScope, local paths), start/stop/scale models, debug model instances via logs, put workers into maintenance, run OpenAI-compatible smoke tests, and look up REST endpoints. Load when the user mentions GPUStack, model deployment, starting/stopping models, scaling replicas, instance log troubleshooting, worker maintenance, GPU resources, inference smoke tests, or the gpustack API."
+description: "GPUStack v2.2.x / v2.3.x cluster operations and inference-service management: inspect clusters/workers/GPUs, deploy models (HuggingFace, ModelScope, local paths), start/stop/scale/restart models, roll back model revisions, debug model instances via logs, put workers into maintenance, manage worker labels and cluster topology, run OpenAI-compatible smoke tests, and look up REST endpoints (including which declared endpoints are unavailable at runtime). Load when the user mentions GPUStack, model deployment, starting/stopping models, scaling replicas, instance log troubleshooting, worker maintenance, GPU resources, inference smoke tests, or the gpustack API."
 license: MIT
 metadata:
   author: iding2959
-  version: "0.1.5"
+  version: "0.2.0"
   language: en
 ---
 
 # GPUStack Manager
 
-Operations skill for GPUStack v2.2.3. Every command, sample output and claim below was executed against a live instance (Docker provider, NVIDIA L40 48GB) — not inferred from the OpenAPI schema.
+Operations skill for GPUStack **v2.2.x / v2.3.x**. Every command and claim below was executed against a live instance — not inferred from the OpenAPI schema.
+
+Versions verified: **v2.3.1** (current baseline, git `458030e`, `192.168.0.21:19980`: 3 clusters / 4 workers / 26 GPUs / 36 models), v2.2.3 (`192.168.0.202`), v2.2.1 / v2.2.0.
+
+**v2.2.3 → v2.3.1 is additive, not breaking**: OpenAPI grew from 133 paths / 190 operations / 33 tags to **203 / 271 / 41**, but core paths kept their methods and parameters, and the start/stop semantics plus the mandatory `cluster_id` still apply — one CLI serves both versions. **However ~70 declared operations are NOT mounted on a default deployment** (Cache Services, PD Modes, Benchmark proxy, …); see pitfall 24.
 
 The CLI ships **inside the Chinese skill**: entry point `../gpustack-manager/scripts/gpustack.py`, implementation package `../gpustack-manager/scripts/gpustack_cli/` next to it (Python 3.9+, stdlib only, zero install). Run the commands below from this skill's directory. Both skills are normally installed together (`npx skills add` installs every skill in the repo) — that is what puts the CLI and `references/` on disk. Tables use Chinese headers with a trailing `共 N 个…` line; `--json` emits raw API JSON that is always jq-safe.
 
@@ -19,7 +23,7 @@ The CLI ships **inside the Chinese skill**: entry point `../gpustack-manager/scr
 ## 1. Quick start
 
 ```bash
-export GPUSTACK_BASE_URL=http://192.168.0.202   # cluster control plane
+export GPUSTACK_BASE_URL=http://192.168.0.21:19980   # cluster control plane (no /v1 suffix)
 export GPUSTACK_API_KEY=...                     # env only — never hardcode
 
 python3 ../gpustack-manager/scripts/gpustack.py health          # healthz / readyz / version
@@ -166,9 +170,7 @@ python3 ../gpustack-manager/scripts/gpustack.py models create --dry-run \
   --backend vLLM --replicas 1 --gpu-selector '{"gpus_per_replica": 1}' \
   --backend-parameter "--max-model-len 8192"
 
-# 3) Poll until running (pending → scheduled → downloading → starting → running)
-watch -n 10 'python3 ../gpustack-manager/scripts/gpustack.py --json instances list --model qwen3-8b \
-  | jq -r ".items[] | \"\(.id)\t\(.state)\t\(.download_progress)%\t\(.state_message)\""'
+# 3) Poll instances until running (pending → scheduled → downloading → starting → running; see 4.3)
 
 # 4) Create a model route, then smoke test (no route = invisible on /v1, see 4.6)
 python3 ../gpustack-manager/scripts/gpustack.py routes create --name qwen3-8b --model qwen3-8b
@@ -270,11 +272,21 @@ All observed in practice, ordered by hit frequency; the full list with reproduct
 14. **The scheduler does not retry after a worker restarts.** `pending` instances stay pending; drive `replicas` to 0 and back up (`models stop` → `models start`) to re-trigger scheduling.
 15. **`tp × pp` world size must equal the GPU count.** Otherwise the instance stays `pending` with `selected gpu count does not match`.
 16. **`instances logs --tail` nominally counts lines but returns log blocks.** `--tail 3` returned 30 lines (multi-line blocks come back whole) and `--tail 200` is effectively everything. Use `instances logs <id> | tail -n N` for exact line counts.
-17. **List endpoints paginate at `perPage=100`.** Page through large clusters: `raw GET '/v2/models?page=2&perPage=100'`.
+17. **List endpoints paginate at `perPage=100`** (`/v2/models/{id}/revisions` defaults to **20**). Page through large clusters: `raw GET '/v2/models?page=2&perPage=100'`.
+18. **Model lists are filtered by owner principal, aggregate counts are not; use username/password to bypass.** On multi-tenant instances a non-owner API key returns `total=0` from `/v2/models` while `dashboard?cluster_id=1` still counts all models and `/v2/my-models` lists them. Switching to `--username admin --password ...` returns everything immediately — **prefer account/password over API keys**.
+19. **`/v2/dashboard` without `cluster_id` can be all zeros.** It counts the "current cluster"; use `dashboard --cluster-id N` on multi-cluster instances.
+20. **Version upgrades are additive, not breaking.** 2.2.0 (131 paths) → 2.2.3 (133) only added CAS login; 2.2.3 → **2.3.1 (203 paths / 271 operations)** is entirely new surface — core paths keep their methods and parameters. One CLI serves both.
+21. **Custom-backend images come from `version_configs`, never auto-matched.** Resolution: `version_configs[version].image_name` → pull on the target worker if absent → `error` with `restart_on_error` retries and `Failed to pull image ...`. Check the mapping and the worker's `docker images` before deploying; override with `--image-name`.
+22. **`/v2/model-files` is keyed by `(local_path, worker_id)`.** Duplicate → `409 AlreadyExists`; missing path → `state=error` + `Path does not exist: ...`; success → `state=ready` with `size` filled in.
+23. **Benchmarks need both `dataset_name` and the runner image.** Profiles pair with datasets: `Throughput`/`Latency`/`Long Context`/`Generation Heavy` use `Random` (plus `--dataset-input-tokens`/`--dataset-output-tokens`), `ShareGPT` uses `ShareGPT`. Profile alone returns 400 `Field dataset_name must be specified`; a worker without `gpustack/benchmark-runner` errors immediately (`Benchmark exited or unhealthy.`). Duplicate names → 409.
+24. **【2.3.1】A declared operation is not a working endpoint — two kinds of 404.** `{"detail":"Not Found"}` = **route not mounted** (in the spec, absent at runtime); `{"error":{"message":"Model not found",...}}` = **route exists, resource doesn't**. Whole tags 404 on a default deployment: Cache Services (17), PD Modes (2), Benchmark inference proxy (15), Source Probe (2), `gpu-instance-types/aggregated`, `gpu-instance-type-flavors`. **Check the runtime table in `../gpustack-manager/references/endpoints.md` §3** before blaming the version. Of 271 operations, roughly 200 work out of the box.
+25. **【2.3.1】Probe templated endpoints with real resource IDs.** A wrong ID turns "route exists, resource missing" into a false "route missing". Pull IDs from `models list --json`; never mix model_id / instance_id / worker_id.
+26. **【2.3.1】A rollback also reverts `replicas`.** `POST /v2/models/{id}/rollback` swaps the whole model spec, and `replicas` lives in that spec — rolling back to a "3 replicas" revision restores 3 replicas. **Run `rollback-preview` and read `changes` first.**
+27. **【2.3.1】`logs/download` is a ZIP; `cache-metrics` can be `available=false`.** The former returns `PK\x03\x04` binary — write it with `-o file.zip`, `| jq` always fails. The latter returns 2xx with `{"available":false,"reason":"..."}` when no shared cache is attached — **test the `available` flag, not `instances.length`**.
 
 ## 6. Endpoint cheat sheet
 
-For anything the CLI does not wrap, use `raw` or curl. Auth header is always `Authorization: Bearer $GPUSTACK_API_KEY`. The full endpoint map (190 operations grouped by tag, with query parameters) is in `../gpustack-manager/references/endpoints.md`; ready-made curl recipes are in `../gpustack-manager/references/curl.md` — this table only keeps the daily-use subset.
+For anything the CLI does not wrap, use `raw` or curl. Auth header is always `Authorization: Bearer $GPUSTACK_API_KEY`. The full map (**271 operations grouped by tag**) is in `../gpustack-manager/references/endpoints-tags.md`; conventions plus the runtime-availability table are in `endpoints.md`; curl recipes are in `curl.md` — this table only keeps the daily-use subset.
 
 | Purpose | Method and path |
 |---|---|
@@ -285,7 +297,10 @@ For anything the CLI does not wrap, use `raw` or curl. Auth header is always `Au
 | Model files / backends / routes | `GET /v2/model-files` `GET /v2/inference-backends` `GET /v2/model-routes` `POST /v2/model-routes` |
 | Overview / usage | `GET /v2/dashboard` `GET /v2/usage/summary?start_date=&end_date=` `GET /v2/usage/meta` |
 | Keys / visible models | `GET /v2/api-keys` `GET /v2/my-models` |
-| Grafana | `GET /v2/{workers\|models\|model-instances\|clusters}/{id}/dashboard` (302) |
+| Revisions / rollback (2.3.1) | `GET /v2/models/{id}/revisions[/{revision}]` `POST /v2/models/{id}/rollback-preview` `POST /v2/models/{id}/rollback` `POST /v2/models/{id}/restart` |
+| Topology / worker labels (2.3.1) | `GET /v2/clusters/{id}/topology` `GET /v2/workers/label-options` `POST /v2/workers/labels` |
+| Log bundle (2.3.1) | `GET /v2/model-instances/{id}/logs/download` (**ZIP**) |
+| Grafana | `GET /v2/{workers\|models\|model-instances\|clusters\|benchmarks}/{id}/dashboard` (302) |
 | OpenAI-compatible | `POST /v1/chat/completions` `POST /v1/embeddings` `GET /v1/models` |
 
 ```bash
@@ -300,9 +315,45 @@ Every list endpoint the CLI covers is wrapped as `{"items":[...],"pagination":{"
 - **Deletion requires `--yes`, and `--yes` is never an agent's default completion.** `models delete` / `routes delete` refuse without it (exit 2); if the CLI reports a missing `--yes`, restate which object would be destroyed to the human instead of retrying with the flag.
 - **Maintenance mode and scaling are both production-impacting.** `workers maintenance --enable` cordons a node and interrupts what runs on it; `models stop` drops every replica and frees ports. Inspect `instances list`, then **get human confirmation** of target and rollback.
 - **Dry-run every write first.** `models create/start/stop/scale` (and `routes create`) support `--dry-run`, which prints the request body at zero cost.
+- **Rollback and restart are production-impacting too (v2.3.1).** `POST .../rollback` swaps the model spec (incl. `replicas`) and rebuilds instances; `.../restart` interrupts live inference. Preview with `rollback-preview` and get human confirmation.
 - **Keys live in env vars or `~/.gpustack/config.json` (mode 600).** Never in scripts, READMEs, commits, or logs. `--api-key` shows up in the process list — one-off debugging only. `api-keys list` returns `masked_value`; ask a human to rotate through the UI when plaintext is needed.
 - **Do not write with `raw` against production.** `raw` bypasses every CLI guard (cluster_id resolution, destructive-action confirmation) and is meant for read-only probing.
 - **Date semantics.** `usage summary` dates are server-local; cross-day statistics follow the server timezone, not the agent's. Check `GET /v2/usage/meta` for granularity when reconciling.
+
+### 4.7 【v2.3.1】Model revisions, rollback and restart
+
+```bash
+# Revision history (perPage defaults to 20) and one revision's full spec (incl. replicas)
+python3 ../gpustack-manager/scripts/gpustack.py raw GET /v2/models/1/revisions | jq -r '.items[]|"\(.revision)\t\(.created_at)"'
+python3 ../gpustack-manager/scripts/gpustack.py raw GET /v2/models/1/revisions/1 | jq -r '.spec'
+
+# Rollback: preview the diff first (changed=false means no-op), then apply; instances are rebuilt
+python3 ../gpustack-manager/scripts/gpustack.py raw POST /v2/models/1/rollback-preview --data '{"target_revision":1}'
+python3 ../gpustack-manager/scripts/gpustack.py raw POST /v2/models/1/rollback --data '{"target_revision":1}'
+
+# Restart in place (cheaper than stop+start; a changed spec_digest means the spec changed too)
+python3 ../gpustack-manager/scripts/gpustack.py raw POST /v2/models/1/restart
+```
+
+**A rollback swaps the whole spec, and `replicas` lives in it** — rolling back to a "3 replicas" revision restores 3 replicas. Always run `rollback-preview` and read `changes` first.
+
+### 4.8 【v2.3.1】Worker labels and cluster topology
+
+```bash
+# Existing label keys/values, and one worker's current labels (WorkerPublic gains `labels` in v2.3.1)
+python3 ../gpustack-manager/scripts/gpustack.py raw GET /v2/workers/label-options | jq -r '.[]|"\(.key)\t\(.values|join(","))"'
+python3 ../gpustack-manager/scripts/gpustack.py raw GET /v2/workers/8 | jq -r '.labels'
+
+# Bulk label update
+python3 ../gpustack-manager/scripts/gpustack.py raw POST /v2/workers/labels \
+  --data '{"worker_ids":[8],"labels":{"topology.gpustack.ai/accelerator-domain":"nvlink-0"}}'
+
+# Topology returns a VOCABULARY, not instance data; unclassified_workers>0 means topology-aware scheduling skips them
+python3 ../gpustack-manager/scripts/gpustack.py raw GET /v2/clusters/1/topology \
+  | jq -r '.vocabulary.known_keys[].key, .total_workers, .unclassified_workers'
+```
+
+Default labels are only `os`/`arch`/`worker-name`. Common topology keys: `topology.gpustack.ai/accelerator-domain` (NVLink/HCCS/UB domain, filled in by hand), `nvidia.com/gpu.clique` (written by the driver).
 
 ### 7.1 Untrusted content: logs and inference output (prompt-injection defence)
 

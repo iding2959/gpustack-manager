@@ -1,7 +1,8 @@
-# GPUStack v2.2.3 踩坑清单（pitfalls）
+# GPUStack 踩坑清单（pitfalls）
 
 **何时读这个文件**：调 API 出现 422/500/404、启停模型不生效、`/v1` 调不通、分页漏数据、日志行数对不上时，先读这里再改代码。
-共 **20 条**（§5.1–§5.20），每条都标了 `[openapi]`（从 OpenAPI/schema 推出）或 `[实测]`（对真实 v2.2.3 实例 `<host>` 发的请求验证）。
+共 **32 条**（§5.1–§5.32），每条都标了 `[openapi]`（从 OpenAPI/schema 推出）或 `[实测]`（对真实实例发的请求验证）。
+版本覆盖：v2.2.0 / v2.2.3 / **v2.3.1**（v2.3.1 相关条目以「2.3.1」标注，基线实例 `192.168.0.21:19980`）。
 配套文件：`endpoints.md`（路径与参数）、`schemas.md`（字段含义）、`curl.md`（可直接跑的片段）。
 
 ## 5. 坑与注意
@@ -161,9 +162,13 @@ v2.2.0 实测（实例只有 1 个用户 `admin`、所有 API key 的 `owner_pri
 
 该端点按「当前集群」统计，多集群实例上默认集群未必是有负载的那个（实测 3 集群实例上不带参数返回全 0，带 `cluster_id=1` 才拿到 3 worker / 20 GPU / 24 模型 / 23 实例）。CLI 提供 `dashboard --cluster-id N`。`[实测]`
 
-### 5.23 v2.2.0 与 v2.2.3 的管理面基本一致
+### 5.23 2.2.x 之间管理面一致；2.3.x 是增量而非破坏
 
-实测两版 OpenAPI：2.2.0 = 131 path，2.2.3 = 133 path，差异仅 `/auth/cas/login`、`/auth/cas/callback`，`/v2/models`、`/v2/dashboard` 的查询参数完全相同。同一套 CLI 可同时打两版，版本问题优先怀疑数据/权限，而不是接口不兼容。`[实测]`
+- **v2.2.0 vs v2.2.3**：131 vs 133 path，差异仅 `/auth/cas/login`、`/auth/cas/callback`；`/v2/models`、`/v2/dashboard` 查询参数完全相同 `[实测]`
+- **v2.2.3 vs v2.3.1**：133 → **203** path、190 → **271** operation、33 → **41** tag，但**全部是新增**：`/v2/models`、`/v2/model-instances`、`/v2/clusters`、`/v2/model-routes` 等核心路径的方法与查询参数未变，`PUT /v2/models/{id}` 的启停语义、`cluster_id` 必填、定位字段交叉校验等既有约束全部沿用 `[实测]` `[openapi]`
+- 实测同一套 CLI（29 子命令）对 v2.2.3 与 v2.3.1 双版本全部跑通，**未做任何代码改动** `[实测]`
+
+**推论**：跨 2.2→2.3 的故障优先怀疑数据/权限/新端点未启用（§5.27），而不是"接口不兼容"。
 
 ### 5.24 自定义后端的镜像是「配置决定」，不是自动匹配
 
@@ -179,4 +184,69 @@ v2.2.0 实测（实例只有 1 个用户 `admin`、所有 API key 的 `owner_pri
 
 `gpu_selector={"gpu_ids":["gpu-worker-206:cuda:4"]}`（id 来自 `GET /v2/gpu-devices` 的 `id`）能精确钉卡：实测实例落到 `worker_name=gpu-worker-206`、`gpu_indexes=[4]`，跑完删除后该卡 `used` 立即回落到基线、无残留容器。只写 `gpus_per_replica` 则是“要一张卡”，具体哪张由调度决定。`[实测]`
 
-**统计**：本文件覆盖 26 条坑（§5.1–§5.26），其中 §5.19（ModelRoute 决定 `/v1` 可见性）与 §5.20（PUT 定位字段）是上线前最容易踩、排查成本最高的两条。
+### 5.27 【2.3.1】OpenAPI 声明 ≠ 运行时可用：两种 404 必须分清
+
+v2.3.1 的 `/openapi.json` 有 271 个 operation，但默认 Docker 部署上**约 70 个端点路由根本没挂**。请求它们返回 `{"detail":"Not Found"}`。
+
+判据（实测，非常关键）：
+
+| 响应体 | 含义 |
+|---|---|
+| `{"detail":"Not Found"}` | **路由不存在** —— spec 里有、运行时没挂载（功能未启用/未开 license） |
+| `{"error":{"message":"Model not found","code":404,"type":"NotFound"}}` | **路由存在，资源不存在** —— id 传错了 |
+| `{"detail":"Method Not Allowed"}` | 路由存在，但方法错（如对 `POST /v1/score` 发 GET） |
+
+默认部署上整块 404 的 tag：`Cache Services`(12) `Cache Service Instances`(3) `Cache Providers`(2) `PD Modes`(2) `Benchmark inference proxy`(15) `Source Probe`(2) `runner-override-entries`(1) `gpu-instance-types/aggregated`、`gpu-instance-type-flavors`(3)。完整表见 `endpoints.md` §3。`[实测]`
+
+**推论**：写排障自动化时，见到 404 先看响应体形态再判因，别一律当"参数错"或"版本不兼容"。
+
+### 5.28 【2.3.1】探模板端点必须用「真实存在的资源 id」
+
+这是我上一轮误判的根因：`GET /v2/models/{id}/revisions` 第一次探到 404，是因为我用了不存在的 model id（`/v2/models/1` 恰好也存在，但 `/v2/models/445` 不存在——445 是**实例** id 不是模型 id）。换成真实 id 后立刻 200。`[实测]`
+
+探针纪律：
+1. 先 `GET /v2/models` 取一个真实 `id`，再拼 `/v2/models/<该id>/revisions`；
+2. 实例类端点用 `GET /v2/model-instances` 的 `id`；
+3. 别拿 worker_id、model_id、instance_id 互相混用。
+
+### 5.29 【2.3.1】模型版本 / 回滚 / 重启三件套
+
+v2.3.1 新增：
+
+| 能力 | 端点 | 实测 |
+|---|---|---|
+| 版本历史 | `GET /v2/models/{id}/revisions` | `{items:[{id,model_id,revision,created_at,created_by}],pagination}`，**`perPage` 默认 20**（不是 100） |
+| 单版本 | `GET /v2/models/{id}/revisions/{revision}` | 多一个 `spec`（当时的模型定义快照） |
+| 删版本 | `DELETE /v2/models/{id}/revisions/{revision}` | — |
+| 预演回滚 | `POST /v2/models/{id}/rollback-preview` | 需 body |
+| 回滚 | `POST /v2/models/{id}/rollback` | 需 body |
+| **重启** | `POST /v2/models/{id}/restart` | 比 stop+start 少一次状态机往返，**实例 id 会变** |
+
+回滚前先 `rollback-preview` 看 spec 差异——回滚会把模型定义整体切回旧 revision，`replicas` 也在 `spec` 里，可能连带改变副本数。`[实测]`
+
+### 5.30 【2.3.1】`logs/download` 返回 ZIP，`cache-metrics` 可能 unavailable
+
+- `GET /v2/model-instances/{id}/logs/download` 返回 **ZIP 二进制**（`PK\x03\x04` 开头，内含 `<worker>.Preparation.log` 等多个文件）。**必须 `-o file.zip` 存盘**；直接看会是一堆乱码，`| jq` 必然失败。`[实测]`
+- `GET /v2/models/{id}/cache-metrics` 在没接共享缓存时返回 `{"available":false,"reason":"The deployment does not use a shared cache service","window":null,"instances":[]}` —— **这是正常返回不是错误**，2xx 但 `available=false`。判空要判 `available` 字段而不是 `instances.length`。`[实测]`
+
+### 5.31 【2.3.1】worker 标签与集群拓扑（新能力，默认值很朴素）
+
+- `GET /v2/workers/{id}` 自 v2.3.1 起带 `labels` 字段，默认只有 `{"os":"linux","arch":"amd64","worker-name":"<name>"}` `[实测]`
+- `GET /v2/workers/label-options` 返回集群内已有标签键与可选值：`[{key:"arch",values:[...]},{key:"os",...},{key:"worker-name",values:[全部worker名]}]`，用于给 `POST /v2/workers/labels` 挑取值 `[实测]`
+- `GET /v2/clusters/{id}/topology` 返回拓扑**词表**（`vocabulary.fields` = Zone/Rack 等层级，`known_keys` = 现有标签键及其归属层级与说明），**不是拓扑实例数据**；实际填拓扑要 `POST /v2/clusters/{id}/topology/locations`（需 body）`[实测]`
+- 常见 known_keys：`topology.gpustack.ai/accelerator-domain`（NVLink/HCCS/UB 域，需手工填）、`nvidia.com/gpu.clique`（GPU 驱动写入）、`network.topology.nvidia.com/accelerator`
+
+### 5.32 【2.3.1】内置后端版本变了，`backend_name` 不再是四选一
+
+| 后端 | v2.2.3 | v2.3.1 |
+|---|---|---|
+| vLLM | 0.25.1 | **0.33.0** |
+| SGLang | — | 0.5.23 |
+| MindIE | — | 2.3.0 |
+| VoxBox | — | 0.0.21 |
+
+**不要硬编码 `0.25.1`**：`--backend-version` 不传就取 `default_version`，跨版本部署脚本应显式查 `backends list` 再填。
+
+同时 `backend_name` 已是自由字符串：实测实例上有 `bge-custom`、`visual-embedding-custom`、`pyannote-diarization:1.0.1-custom` 等自定义后端，`--backend` 直接传这些名字即可，不要再假设"只有 vLLM/SGLang/MindIE/VoxBox 四个"。`[实测]`
+
+**统计**：本文件覆盖 32 条坑（§5.1–§5.32）。上线前最容易踩、排查成本最高的四条：§5.19（ModelRoute 决定 `/v1` 可见性）、§5.20（PUT 定位字段）、§5.27（两种 404 要分清）、§5.28（探端点要用真实 id）。
