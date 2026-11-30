@@ -94,7 +94,7 @@ Auth header is always `Authorization: Bearer <key>`; missing or wrong key yields
 | `benchmarks list` | Stored benchmarks | `benchmarks list` |
 | `backends list` | Backends with `backend_name` / `default_version` | `backends list` |
 | `routes list` / `routes get <name\|id>` | Model routes; prerequisite for `/v1` inference (see 4.6) | `routes list` |
-| `routes create --name N --model <name\|id> [--weight W] [--dry-run]` | Expose a model on `/v1` | see 4.6 |
+| `routes create --name N --model <name\|id> [--categories C] [--weight W] [--dry-run]` | Expose a model on `/v1`; **`--categories` drives UI placement — omit it and the model appears in no section** | see 4.6 |
 | `routes delete <name\|id> --yes` | Remove a route (model vanishes from `/v1` immediately) | `routes delete qwen3-8b --yes` |
 | `model-files list` | Model download tasks and progress | `model-files list` |
 
@@ -190,7 +190,7 @@ This section keeps only the highest-frequency, highest-debug-cost ones.
 
 1. **`local_path` must exist inside the worker container.** The default compose mounts only `/var/lib/gpustack`; `/mnt/models` is invisible and the model sits in `scheduled` forever. Mount it read-only into the worker.
 2. **A worker without `/var/run/docker.sock` cannot start instances.** Stuck in `scheduled`, log says `No available deployer`. The most common failure.
-3. **Ready ≠ inferable: `/v1` needs a model route.** Without one `/v1/models` is empty and chat returns `404 Model not found` (see 4.6).
+3. **Ready ≠ inferable: `/v1` needs a model route, created with `--categories`.** Without a route `/v1/models` is empty and chat 404s; without `categories` the model is fully callable via `/v1` yet invisible in every UI section (`pitfalls.md` §5.35).
 4. **The PUT body needs the source locator, and parameter edits never rebuild instances.** Three bare fields return 422; after changing parameters you must stop+start or the instance keeps the old args (see 4.2).
 5. **Legacy `--gpu-selector` keys are silently dropped.** Only `{gpu_ids?, gpus_per_replica?}` is recognized; `'{"nvidia.com/gpu":1}'` returns 200 but persists nothing.
 6. **`*/dashboard` endpoints are 302 redirects to Grafana, not JSON.** Use curl `-i`, never `| jq`, never `-L`.
@@ -199,7 +199,8 @@ This section keeps only the highest-frequency, highest-debug-cost ones.
 9. **`categories` auto-inference is often wrong.** ASR / language-ID / diarization get written as `llm`, so they are missing from the speech section of the UI (see the "categories" section in `../gpustack-manager/references/schemas.md`).
 10. **Multi-model on one GPU requires `sum(util) ≤ 1.0`.** The scheduler sums claims; free memory in `nvidia-smi` does not help (see `../gpustack-manager/references/vram-budget.md`).
 11. **Custom-backend VRAM claims are estimated, badly inflated, and must be corrected by hand.** Built-in backends compute `util × total VRAM` exactly; a Custom backend has no util, so gpustack estimates from the **model file size** with a 2 GiB floor — measured: 5 audio models declared 16.22 GiB while actually using 4.39 GiB. Fix with `PUT /v2/model-instances/{id}` on `computed_resource_claim` (no workload rebuild, no outage); see the "Custom" section of `../gpustack-manager/references/vram-budget.md`.
-12. **Troubleshoot with `log-options` to tell log sources apart.** vLLM errors live in the `kind=workload` (Engine) container, not the preparation log; logs from the previous round are gone after an instance is rebuilt (`previous=true` returns 404). Do not grep for one keyword — `tail -40` the raw end first (see `pitfalls.md` §5.34).
+12. **Troubleshoot with `log-options`, and read the `previous` round.** vLLM errors live in the `kind=workload` (Engine) container, not the preparation log; an empty `state_message` does not mean "no error" (a vLLM crash never writes it); **the real traceback is often in the `previous: true` round** (the current round can be 0 lines). Do not anchor on `ValueError` alone — an unsupported GPU architecture reports `torch.AcceleratorError: CUDA error: no kernel image is available`. Measured: create → `state=error` takes ~60 s (see `pitfalls.md` §5.34).
+13. **Creating a route without `categories` makes the model vanish from the UI.** It defaults to an empty array: `/v1/models` lists it and `chat` returns 200, but the Web UI shows it in no section at all. `routes create --categories <cat>` (inherits the model's value when omitted), verify with `routes list` — a `-` in the categories column means it is empty (`pitfalls.md` §5.35).
 
 Topic index (see `../gpustack-manager/references/pitfalls.md`):
 

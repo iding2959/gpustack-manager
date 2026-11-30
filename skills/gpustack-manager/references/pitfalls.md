@@ -1,7 +1,7 @@
 # GPUStack 踩坑清单（pitfalls）
 
 **何时读这个文件**：调 API 出现 422/500/404、启停模型不生效、`/v1` 调不通、分页漏数据、日志行数对不上时，先读这里再改代码。
-共 **34 条**（§5.1–§5.34），每条都标了 `[openapi]`（从 OpenAPI/schema 推出）或 `[实测]`（对真实实例发的请求验证）。
+共 **35 条**（§5.1–§5.35），每条都标了 `[openapi]`（从 OpenAPI/schema 推出）或 `[实测]`（对真实实例发的请求验证）。
 版本覆盖：v2.2.0 / v2.2.3 / **v2.3.1**（v2.3.1 相关条目以「2.3.1」标注，基线实例 `192.168.0.21:19980`）。
 配套文件：`endpoints.md`（路径与参数）、`schemas.md`（字段含义）、`curl.md`（可直接跑的片段）。
 
@@ -297,20 +297,66 @@ curl -s -b $CK "$BASE/v2/model-instances/$ID/logs?container_name=default&tail=20
 curl -s -b $CK "$BASE/v2/model-instances/$ID/logs?offset=0&limit=1000"
 ```
 
-**关键限制：`previous=true` 在实例重建后返回 `404 Requested round logs are unavailable`。**
-旧实例一旦被回收日志就没了 —— 所以要抓启动失败的原因，必须在**那一轮实例还活着时**抓到，
-或者干脆去 worker 上 `docker logs <容器>`（容器可能还在）。
+#### 坑一：`state_message` 常常是空的，别指望它告诉你原因
+
+实例已经 `state=error`，但 `GET /v2/model-instances/{id}` 的 `state_message` 返回**空字符串** `[实测]`
+（2026-11-30，192.168.0.21:19980，vLLM 启动失败）。`state_message` 只在部分失败路径下才有值
+（如拉镜像失败、路径不存在），**vLLM 自己崩掉不会写进去**。
+
+所以看到 `error` 却 `state_message` 为空，不代表「没有错误信息」，而是要去 Engine 日志里挖。
+
+#### 坑二：真正的报错经常在 `previous: true` 那一轮
+
+`log-options` 可能返回**多轮**记录，`previous=true` 表示上一个容器（本次重启之前的那个）`[实测]`：
+
+```json
+{"restarts": [
+  {"previous": false, "sources": [...], "lines": 0},     ← 当前轮，可能还没内容
+  {"previous": true,  "sources": [...], "lines": 190}    ← 错误现场在这里
+]}
+```
+
+实测：`previous=false` 那轮 **0 行**，`previous=true` 那轮才 190 行且含 traceback。
+**只看当前轮会一无所获**。排障时要把所有轮次都取一遍，从 `previous=true` 开始看。
+
+（注意与上一条的关系：`previous=true` 作为 **logs 接口参数**在实例重建后可能 404，
+但 `log-options` 里列出的 previous 轮次的 `source` 仍然可读 —— 两者不是一回事。）
+
+#### 坑三：锚点不能只用 `ValueError`
+
+不同失败模式的错误类完全不同，只 grep `ValueError` 会漏掉一大半 `[实测]`：
+
+| 失败类型 | 真正的锚点 |
+|---|---|
+| KV/显存不足 | `ValueError: To serve at least one request with the model's max seq len` |
+| **GPU 架构不支持** | `torch.AcceleratorError: CUDA error: no kernel image is available for execution on the device` |
+| 精度不支持 | `WARNING ... doesn't support torch.bfloat16. Falling back to torch.float16` |
+| 镜像/权重问题 | `Failed to pull image` / `Path does not exist` |
+| 兜底 | 最后一行 `RuntimeError: Engine core initialization failed` |
+
+**推荐锚点**（一条搞定大部分）：
+
+```bash
+grep -nE "ValueError|AcceleratorError|AssertionError|doesn't support|no kernel image|Failed to|RuntimeError" engine.log
+```
+
+真实案例：V100（CC 7.0）上跑 vLLM 0.33.0（PyTorch 只支持 CC ≥ 7.5），报的是
+`torch.AcceleratorError: CUDA error: no kernel image is available` —— 和显存一点关系都没有，
+只 grep `ValueError` 会完全找不到方向，误以为又是 KV 不够。
 
 #### 排障顺序（别再瞎等）
 
 1. `instances list --model <m>` 拿**当前**实例 id —— stop/start 后 id 必变，别用旧的
-2. 看 `state`：`running` 就别再拉日志了；`error` 才需要日志
-3. `log-options` 找到 `kind=workload` 的 source
-4. 按 source 取日志，**先看最后 20 行**（报错在尾部，不在开头）
-5. 找 `ValueError` / `non-default args` / `Available KV cache` 三个锚点
+2. 看 `state`：`running` 就停手（别继续 sleep 等，很多次实例早已 running）；`error` 才需要日志
+3. `state_message` 有值就看它，为空直接进下一步
+4. `log-options` 取**所有**轮次，优先 `previous=true`
+5. 按 source + worker_id 取日志全文（`tail` 别太小，错误可能在几百行前），用上面那组锚点搜
+
+时间参考：vLLM 启动失败从创建到 `state=error` 约 **60 秒**（实测 61s），
+之后日志就定格了，随时可取，不必守着。
 
 **不要用 `| grep 关键词` 过滤后只看结果** —— `RuntimeError: Engine core initialization failed`
-在 traceback 最后一行，`ValueError` 在它上面几十行，grep 一个词很容易两者全漏。
+在 traceback 最后一行，根因在它上面几十行，grep 一个词很容易两者全漏。
 先 `tail -40` 看原始尾部，再决定过滤什么。
 
 #### 启动校验失败的两个数字（vLLM 会直接告诉你）
@@ -327,4 +373,28 @@ Based on the available memory, the estimated maximum model length is 6816.
 实测样例（hy-mt2-7B-FP8 on L4 23.99 GiB）：权重 7.49 GiB，固定开销实测 8.77 GiB，
 8192 需 1.0 GiB KV → 最小 util = (8.77+1.0)/23.99 = **0.407**；util 0.40 差一点就失败，0.45 正常。
 
-**统计**：本文件覆盖 34 条坑（§5.1–§5.34）。上线前最容易踩、排查成本最高的四条：§5.19（ModelRoute 决定 `/v1` 可见性）、§5.20（PUT 定位字段）、§5.27（两种 404 要分清）、§5.28（探端点要用真实 id）。
+### 5.35 建路由不指定 `categories` → 模型在 UI 里凭空消失
+
+`POST /v2/model-routes` 不传 `categories` 就是**空数组** `[]`，后果很隐蔽：
+
+- `/v1/models` 里**正常列出**、`chat` **正常返回 200**
+- 但 Web UI 的任何板块（对话 / 语音 / 向量）**都找不到它**
+- 前端只按 `categories` 归类，空数组不落入任何 tab
+
+实测：hy-mt2 建路由时漏了 categories，`/v1` 调用完全正常，UI 里查无此模型，
+`PUT /v2/model-routes/{id}` 补成 `["llm"]` 后立刻出现 `[实测]`。
+
+与 §5.33 的区别：那条是「改参不重建实例」，这条是「建路由不指定分类」，两者都会让人误判成别的故障。
+
+```bash
+# 建时就指定（推荐）
+routes create --name <route> --model <model> --categories speech_to_text
+# 建完立即核对，空数组就是错的
+routes list          # categories 列为 "-" 说明为空
+routes get <route>   # 逐条看
+```
+
+CLI 的 `--categories` 可重复或逗号分隔；不传时**自动继承目标模型的 categories**，
+但模型侧的自动推断本身常是错的（见 `schemas.md` 的 categories 一节），所以关键模型建议显式写。
+
+**统计**：本文件覆盖 35 条坑（§5.1–§5.35）。上线前最容易踩、排查成本最高的四条：§5.19（ModelRoute 决定 `/v1` 可见性）、§5.20（PUT 定位字段）、§5.27（两种 404 要分清）、§5.28（探端点要用真实 id）。

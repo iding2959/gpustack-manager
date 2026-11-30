@@ -114,7 +114,7 @@ SKILL.md 只放「让 Agent 会正确操作」的最小集；细节一律去 ref
 | `api-keys list/get/create/delete` | key 管理；create 的**明文只返回一次**，delete 需 `--yes` |
 | `benchmarks list/get/logs/create/state/delete` | 压测；**create 会真打流量**，需实例名 + `--dataset-name` |
 | `backends list` | 推理后端与 `default_version`（版本随实例变化，别硬编码） |
-| `routes list/get/create/delete` | 模型路由；**`/v1` 推理的前置条件**（playbook 4.7），delete 需 `--yes` |
+| `routes list/get/create/delete` | 模型路由；**`/v1` 推理的前置条件**。create 带 `--categories`（漏了 UI 里找不到），delete 需 `--yes`（playbook 4.7） |
 | `model-files list/get/create/delete` | **已登记的模型文件**（部署前先查它，别去翻磁盘）；`state=ready` 才可用，`error` 看 `state_message`，删除需 `--yes` |
 
 ### 3.2 模型生命周期
@@ -207,7 +207,7 @@ python3 scripts/gpustack.py models create --dry-run \
 
 1. **worker 没挂 `/var/run/docker.sock` → 容器起不来。** 模型卡 `scheduled`，日志 `No available deployer`。最高频。
 2. **`local_path` 必须是 worker 容器内可见的路径。** 默认 compose 只挂 `/var/lib/gpustack`，`/mnt/models` 不存在 → 永远卡 `scheduled`。
-3. **模型 ready ≠ 可推理：`/v1` 必须先建 model route。** 否则 `/v1/models` 空、chat 报 `404 Model not found`（playbook 4.7）。
+3. **模型 ready ≠ 可推理：`/v1` 必须先建 model route，且建时要给 `--categories`。** 没路由则 `/v1/models` 空、chat 报 404；漏了 `categories` 则 `/v1` 能调但 UI 任何板块都找不到该模型（playbook 4.7 / `pitfalls.md` §5.35）。
 4. **PUT 要带 source 定位字段，且改参不重建实例。** 只发 `{source,name,replicas}` 会 422；改参后**必须 stop+start**（playbook 4.3）。
 5. **`--gpu-selector` 旧写法被静默丢弃。** 只认 `{gpu_ids?, gpus_per_replica?}`；传 `'{"nvidia.com/gpu":1}'` 返回 200 但不落库。
 6. **`categories` 自动推断经常错。** ASR/语种识别/说话人分离会被写成 `llm`，语音页就找不到它（见 `schemas.md` categories）。
@@ -217,7 +217,7 @@ python3 scripts/gpustack.py models create --dry-run \
 10. **多模型同卡要算 `sum(util) ≤ 1.0`。** 调度器看 claim 之和，`nvidia-smi` 有空闲也没用（见 `vram-budget.md`）。
 11. **自定义后端（Custom）的显存 claim 是估的，虚高严重，必须手动核对。** 内置后端按 `util × 卡总量` 精确算，Custom 后端没有 util，gpustack 按**模型文件大小**估算且有 2 GiB 下限——实测 5 个音频模型声明 16.22 GiB 实际只用 4.39 GiB。用 `PUT /v2/model-instances/{id}` 改 `computed_resource_claim` 可下调（不重建、不中断），详见 `vram-budget.md` 的「自定义后端」一节。
 12. **`/v2/models` 按 principal 过滤，admin key 也看不到别人的模型。** 列表为空不等于没有模型，优先用账号密码登录。
-13. **排障先 `log-options` 分清日志来源。** vLLM 的报错在 `kind=workload`(Engine) 容器里，不在 preparation 日志；实例重建后旧轮次日志丢失（`previous=true` 会 404）。别只 grep 关键词，先 `tail -40` 看原始尾部（见 `pitfalls.md` §5.34）。
+13. **排障先 `log-options`，且要取 `previous` 轮。** vLLM 报错在 `kind=workload`(Engine) 容器，不在 preparation；`state_message` 为空不等于没错误（vLLM 崩溃不写它）；**真报错常在 `previous: true` 那一轮**。锚点别只用 `ValueError`——GPU 架构不支持报的是 `torch.AcceleratorError: no kernel image`。详见 `pitfalls.md` §5.34。
 
 按主题查完整清单（`references/pitfalls.md`）：
 

@@ -21,6 +21,21 @@ from ..output import (
 from ..resolve import resolve_model, resolve_route
 
 
+# UI 已知板块；categories 是自由字符串数组（服务端无强枚举，写错不报错只是不显示）
+KNOWN_CATEGORIES = ("llm", "speech_to_text", "reranker", "embedding", "image")
+
+
+def parse_categories(values: list) -> list:
+    """--categories 可重复或逗号分隔，去重保序。"""
+    out: list = []
+    for raw in values:
+        for item in str(raw).replace("，", ",").split(","):
+            item = item.strip()
+            if item and item not in out:
+                out.append(item)
+    return out
+
+
 def cmd_routes_list(cfg: Config, args: argparse.Namespace) -> int:
     payload, items = fetch_list(cfg, "/v2/model-routes")
     items = sort_items(items)
@@ -33,13 +48,14 @@ def cmd_routes_list(cfg: Config, args: argparse.Namespace) -> int:
             item.get("effective_name") or item.get("name"),
             count_of(item.get("targets")),
             count_of(item.get("ready_targets")),
+            ",".join(item.get("categories") or []) or "-",
             item.get("access_policy"),
             item.get("description"),
             item.get("created_at"),
         ]
         for item in items
     ]
-    print_table(["ID", "名称", "targets", "ready_targets", "访问策略", "描述", "创建时间"], rows)
+    print_table(["ID", "名称", "targets", "ready_targets", "categories", "访问策略", "描述", "创建时间"], rows)
     if rows:
         print(f"\n共 {len(rows)} 条路由。")
         print("提示：v2.2.3 的 route 只回 targets/ready_targets 计数，target 明细由 add-targets 接口维护。")
@@ -60,6 +76,7 @@ def cmd_routes_get(cfg: Config, args: argparse.Namespace) -> int:
         ["ready_targets", count_of(detail.get("ready_targets"))],
         ["访问策略", detail.get("access_policy")],
         ["描述", detail.get("description")],
+        ["categories", ",".join(detail.get("categories") or []) or "-"],
         ["generic_proxy", detail.get("generic_proxy")],
         ["创建时间", detail.get("created_at")],
         ["更新时间", detail.get("updated_at")],
@@ -75,6 +92,15 @@ def cmd_routes_create(cfg: Config, args: argparse.Namespace) -> int:
         "name": args.name,
         "targets": [{"model_id": model.get("id"), "weight": args.weight}],
     }
+    # categories 决定 UI 把路由归到哪个板块（对话/语音/向量）。不传就是空数组，
+    # 模型在 /v1/models 里可见但界面板块里找不到——必须显式指定。
+    if args.categories:
+        payload["categories"] = parse_categories(args.categories)
+    elif not args.no_inherit_categories:
+        # 没显式指定时从目标模型继承，避免出现「模型有分类、路由没分类」的割裂
+        inherited = model.get("categories") or []
+        if inherited:
+            payload["categories"] = list(inherited)
     if args.description:
         payload["description"] = args.description
     if args.dry_run:
@@ -92,6 +118,11 @@ def cmd_routes_create(cfg: Config, args: argparse.Namespace) -> int:
         f"已创建模型路由 {result.get('name')} "
         f"(id={result.get('id')}, targets={count_of(result.get('targets'))})"
     )
+    cats = result.get("categories") or []
+    if cats:
+        print(f"UI 板块: {','.join(cats)}")
+    else:
+        print("警告: categories 为空，模型不会出现在任何 UI 板块里；用 --categories 指定")
     print("提示：/v1 推理要靠 route 才路由得到模型（实测 v2.2.0/v2.2.1/v2.2.3 均如此），建好后 /v1/models 才会出现该模型。")
     return EXIT_OK
 
@@ -128,6 +159,17 @@ def register(subparsers: Any, common: argparse.ArgumentParser) -> None:
     p.add_argument("--name", required=True, help="路由名（对外的模型名）")
     p.add_argument("--model", required=True, help="目标模型名或 ID")
     p.add_argument("--weight", type=int, default=1, help="目标权重，默认 1")
+    p.add_argument(
+        "--categories",
+        action="append",
+        metavar="CAT",
+        help="UI 板块归属，可重复或逗号分隔；不传则继承目标模型的 categories",
+    )
+    p.add_argument(
+        "--no-inherit-categories",
+        action="store_true",
+        help="不继承模型 categories（显式留空）",
+    )
     p.add_argument("--description", help="路由描述")
     p.add_argument("--dry-run", action="store_true", help="只打印将要提交的请求体，不真正创建")
     p.set_defaults(func=cmd_routes_create)

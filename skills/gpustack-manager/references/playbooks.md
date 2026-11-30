@@ -112,8 +112,10 @@ python3 scripts/gpustack.py --json models list | jq -r '.items[] | "\(.name)\t\(
 python3 scripts/gpustack.py --json instances list --model qwen3-8b | jq -r '.items[] | "\(.id)\t\(.state)"'
 
 # 2) 建路由把模型挂到 /v1（--dry-run 先看请求体）
+#    --categories 决定 UI 归到哪个板块；不传会继承目标模型的值，但模型本身常是错的
 python3 scripts/gpustack.py routes create --dry-run --name qwen3-8b --model qwen3-8b --weight 1
-python3 scripts/gpustack.py routes create --name qwen3-8b --model qwen3-8b --weight 1
+python3 scripts/gpustack.py routes create --name whisper-v3 --model whisper-large-v3 \
+  --categories speech_to_text --weight 1
 
 # 3) 核对：routes get 看 targets/ready_targets；/v1/models 看可见性
 python3 scripts/gpustack.py routes get qwen3-8b
@@ -126,8 +128,21 @@ python3 scripts/gpustack.py routes delete qwen3-8b --yes
 
 实测：建路由前 `/v1/models` 为空、chat 404；建完立刻列出并 chat 成功。路由关键字段 `name` / `targets` / `ready_targets` / `access_policy`——`ready_targets=0` 说明目标模型没就绪。
 
-**`categories` 决定 UI 归到哪个板块，且经常推断错**（ASR/语种识别被写成 `llm`，语音页就找不到它）。
-查改方法、合法取值、PUT 注意事项见 `references/schemas.md` 的「categories」一节。
+**建路由必须指定 `--categories`。** 它决定 UI 把模型归到哪个板块，**漏了就是空数组**——
+模型在 `/v1/models` 里正常可见、能调用，但界面任何板块都找不到它，极难排查。
+
+```bash
+# 推荐：显式指定
+python3 scripts/gpustack.py routes create --name <route> --model <model> --categories speech_to_text
+# 不传时自动继承目标模型的 categories（但模型侧本身常是错的，见 schemas.md）
+python3 scripts/gpustack.py routes create --name <route> --model <model>
+# 显式留空（少见）
+python3 scripts/gpustack.py routes create --name <route> --model <model> --no-inherit-categories
+```
+
+取值：`llm` / `speech_to_text` / `reranker` / `embedding` / `image`（自由字符串，写错不报错只是不显示）。
+改已有路由用 `raw PUT /v2/model-routes/{id}`，**必须同时带 name + categories + targets**，
+漏 `targets` 会把路由清空。完整说明见 `references/schemas.md` 的「categories」一节。
 
 ## 4.8 全量巡检
 
