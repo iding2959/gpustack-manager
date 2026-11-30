@@ -1,7 +1,7 @@
 # GPUStack 踩坑清单（pitfalls）
 
 **何时读这个文件**：调 API 出现 422/500/404、启停模型不生效、`/v1` 调不通、分页漏数据、日志行数对不上时，先读这里再改代码。
-共 **32 条**（§5.1–§5.32），每条都标了 `[openapi]`（从 OpenAPI/schema 推出）或 `[实测]`（对真实实例发的请求验证）。
+共 **33 条**（§5.1–§5.33），每条都标了 `[openapi]`（从 OpenAPI/schema 推出）或 `[实测]`（对真实实例发的请求验证）。
 版本覆盖：v2.2.0 / v2.2.3 / **v2.3.1**（v2.3.1 相关条目以「2.3.1」标注，基线实例 `192.168.0.21:19980`）。
 配套文件：`endpoints.md`（路径与参数）、`schemas.md`（字段含义）、`curl.md`（可直接跑的片段）。
 
@@ -249,4 +249,18 @@ v2.3.1 新增：
 
 同时 `backend_name` 已是自由字符串：实测实例上有 `bge-custom`、`visual-embedding-custom`、`pyannote-diarization:1.0.1-custom` 等自定义后端，`--backend` 直接传这些名字即可，不要再假设"只有 vLLM/SGLang/MindIE/VoxBox 四个"。`[实测]`
 
-**统计**：本文件覆盖 32 条坑（§5.1–§5.32）。上线前最容易踩、排查成本最高的四条：§5.19（ModelRoute 决定 `/v1` 可见性）、§5.20（PUT 定位字段）、§5.27（两种 404 要分清）、§5.28（探端点要用真实 id）。
+### 5.33 `PUT /v2/models/{id}` 改参数不重建实例（改完必须 stop+start）
+
+改后端参数（`backend_parameters` / `env` / `image_name` / `gpu_selector`）后：
+
+- `models get` / `GET /v2/models/{id}` **立刻显示新值**，但**运行中的实例仍跑旧参数**；
+- 判据是实例日志开头的 `non-default args:` 一行——它反映的是真正传给 vLLM 的参数，不是数据库记录；
+- 必须 `models stop` → `models start`，新实例（id 会变）才用新参数重建 `[实测]`。
+
+实测踩过：把 `--gpu-memory-utilization` 从 0.75 改成 0.68，`models get` 显示 0.68，但日志里 util 仍是 0.75，
+以为是参数没写进去，实际是实例没重建。只改 `replicas` 的 start/stop/scale 不受此影响（那条路径本来就会重建）。
+
+写配置时容易连带踩的另一个坑：`--backend-parameter` 是**整体替换**而非追加，
+所以改参前必须先 `models get` 看清现有全部 flag，否则一次 PUT 会把没列出的参数全部抹掉。
+
+**统计**：本文件覆盖 33 条坑（§5.1–§5.33）。上线前最容易踩、排查成本最高的四条：§5.19（ModelRoute 决定 `/v1` 可见性）、§5.20（PUT 定位字段）、§5.27（两种 404 要分清）、§5.28（探端点要用真实 id）。

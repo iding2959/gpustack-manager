@@ -89,7 +89,22 @@ def cmd_models_get(cfg: Config, args: argparse.Namespace) -> int:
         ["创建时间", model.get("created_at")],
         ["更新时间", model.get("updated_at")],
     ]
+    # 改参前必须能看见现状：backend_parameters 是调显存/上下文的主要抓手，
+    # 默认表格里不显示它，改参只能靠 --json 或 curl，容易漏看现有 flag 而误删
+    params = model.get("backend_parameters") or []
+    env = model.get("env") or {}
+    selector = model.get("gpu_selector") or {}
+    if selector:
+        gpu_ids = selector.get("gpu_ids") or []
+        rows.append(
+            ["GPU 选择", f"{','.join(gpu_ids) or '-'} (per_replica={selector.get('gpus_per_replica', '-')})"]
+        )
     print(format_table(["字段", "值"], rows))
+    # 这两个字段可能很长且要逐项看清，不能走表格（单元格会被 clip 成一行）
+    print("\n后端参数:")
+    print("\n".join(f"  {token}" for token in params) if params else "  -")
+    print("\n环境变量:")
+    print("\n".join(f"  {k}={v}" for k, v in env.items()) if env else "  -")
     return EXIT_OK
 
 
@@ -145,6 +160,71 @@ def cmd_models_stop(cfg: Config, args: argparse.Namespace) -> int:
 
 def cmd_models_scale(cfg: Config, args: argparse.Namespace) -> int:
     return set_replicas(cfg, args, args.replicas)
+
+
+# update 只应改「可写」字段；整对象回写会把 id/created_at 等只读字段带进去（服务端会拒）
+UPDATABLE_FIELDS = (
+    "backend",
+    "backend_version",
+    "image_name",
+    "gpu_selector",
+    "worker_selector",
+    "backend_parameters",
+    "env",
+    "placement_strategy",
+    "cpu_offloading",
+    "distributed_inference_across_workers",
+    "description",
+    "meta",
+)
+
+
+def cmd_models_update(cfg: Config, args: argparse.Namespace) -> int:
+    """PUT 改模型参数。
+
+    关键约束（实测）：PUT 只改数据库记录，**不会重建已运行的实例**。
+    改完必须 models stop → models start，新参数才真正落到新实例上，
+    否则日志里看到的还是旧 args，很容易误判「参数没生效」。
+    """
+    model = resolve_model(cfg, args.model)
+    body: Dict[str, Any] = dict(model_replicas_payload(model, args.replicas if args.replicas is not None else model.get("replicas", 1)))
+
+    if args.backend_parameter is not None:
+        body["backend_parameters"] = parse_backend_parameters(args.backend_parameter)
+    if args.env is not None:
+        body["env"] = parse_env_pairs(args.env)
+    if args.image_name is not None:
+        body["image_name"] = args.image_name
+    if args.backend_version is not None:
+        body["backend_version"] = args.backend_version
+    if args.gpu_selector is not None:
+        body["gpu_selector"] = parse_json_option(args.gpu_selector, "--gpu-selector")
+    if args.placement_strategy is not None:
+        body["placement_strategy"] = args.placement_strategy
+    if args.description is not None:
+        body["description"] = args.description
+
+    changed = [key for key in UPDATABLE_FIELDS if key in body]
+    if not changed:
+        raise UsageError("models update 至少要给一个可改字段（如 --backend-parameter / --env）")
+
+    if args.dry_run:
+        if args.json:
+            dump_json(body)
+        else:
+            print(f"[dry-run] PUT /v2/models/{model['id']} 请求体（未发送）:")
+            dump_json(body)
+        return EXIT_OK
+
+    result = require_ok(_request(cfg, "PUT", f"/v2/models/{model['id']}", data=body)).json() or {}
+    if args.json:
+        dump_json(result)
+        return EXIT_OK
+    print(f"已更新模型 {result.get('name')} (id={result.get('id')})，改动字段: {', '.join(changed)}")
+    # 这是最容易踩的一步：不重建实例等于没改
+    print("重要：PUT 只改记录，不重建运行中的实例。要让新参数生效，必须：")
+    print(f"  models stop {result.get('name')} && models start {result.get('name')} -r 1")
+    return EXIT_OK
 
 
 def build_model_payload(cfg: Config, args: argparse.Namespace) -> Dict[str, Any]:
@@ -203,6 +283,9 @@ def parse_backend_parameters(values: Sequence[str]) -> List[str]:
     否则服务端拼命令行时 shlex 会把引号吃掉。"""
     tokens: List[str] = []
     for value in values:
+        # 传空串表示「显式清空」，shlex 会给出空列表，这里不能当没给过
+        if not value.strip():
+            continue
         try:
             tokens.extend(shlex.split(value))
         except ValueError as exc:
@@ -335,6 +418,30 @@ def register(subparsers: Any, common: argparse.ArgumentParser) -> None:
     p.add_argument("--env", action="append", metavar="KEY=VALUE", help="环境变量，可重复")
     p.add_argument("--dry-run", action="store_true", help="只打印将要提交的请求体，不真正创建")
     p.set_defaults(func=cmd_models_create)
+
+    p = add_sub(models_sub, "update", "改模型参数（PUT；改完需 stop+start 才生效）", common)
+    p.add_argument("model", metavar="<name|id>")
+    p.add_argument(
+        "--backend-parameter",
+        dest="backend_parameter",
+        action="append",
+        metavar="'--flag value'",
+        help="整体替换 backend_parameters，可重复；给空字符串表示清空",
+    )
+    p.add_argument("--env", action="append", metavar="KEY=VALUE", help="整体替换环境变量，可重复")
+    p.add_argument("--image-name", dest="image_name", help="自定义运行时镜像")
+    p.add_argument("--backend-version", dest="backend_version", help="后端版本")
+    p.add_argument("--gpu-selector", dest="gpu_selector", help="GPU 选择器 JSON")
+    p.add_argument(
+        "--placement-strategy",
+        dest="placement_strategy",
+        choices=["spread", "binpack"],
+        help="放置策略",
+    )
+    p.add_argument("--description", help="模型描述")
+    p.add_argument("-r", "--replicas", type=int, default=None, help="顺带设定副本数")
+    p.add_argument("--dry-run", action="store_true", help="只打印将要提交的请求体，不真正修改")
+    p.set_defaults(func=cmd_models_update)
 
     p = add_sub(models_sub, "delete", "删除模型（必须 --yes）", common)
     p.add_argument("model", metavar="<name|id>")
