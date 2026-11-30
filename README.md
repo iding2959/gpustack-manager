@@ -186,20 +186,54 @@ python3 skills/gpustack-manager/scripts/gpustack.py raw GET /v2/model-instances 
 ```
 gpustack-manager/
 ├── skills/gpustack-manager/
-│   ├── SKILL.md                       # 中文入口（Agent 每次必读，≤500 行）
-│   ├── references/                    # 按需加载
-│   │   ├── endpoints.md               #   调用约定 + 高频速查 + 运行时可用性总表
-│   │   ├── endpoints-tags.md          #   端点全表（271 个 operation，按 41 个 tag）
-│   │   ├── schemas.md                 #   对象字段 / 枚举
-│   │   ├── pitfalls.md                #   实测坑全集（排障前必读）
-│   │   └── curl.md                    #   手写 curl/jq 片段
+│   ├── SKILL.md                        # 中文入口（Agent 每次必读，267 行）
+│   ├── references/                     # 按需加载，用到哪个读哪个
+│   │   ├── playbooks.md                #   典型任务剧本（13 条，可直接复制执行）
+│   │   ├── playbooks-en.md             #   同上英文版
+│   │   ├── pitfalls.md                 #   实测坑全集 35 条（排障前必读）
+│   │   ├── safety.md                   #   安全边界 + prompt injection 防护（写操作前必读）
+│   │   ├── vram-budget.md              #   显存预算反推 / 多模型共存 / Custom 后端 claim
+│   │   ├── schemas.md                  #   对象字段 / 枚举 / categories 归属
+│   │   ├── endpoints.md                #   调用约定 + 高频速查 + 运行时可用性总表
+│   │   ├── endpoints-tags.md           #   端点全表（271 operation / 41 tag，421 行）
+│   │   └── curl.md                     #   手写 curl + jq 片段
 │   └── scripts/
-│       ├── gpustack.py                # CLI 入口（仅标准库）
-│       └── gpustack_cli/              #   config / http / output / resolve / cli + commands/
-├── skills/gpustack-manager-en/SKILL.md # 英文入口
+│       ├── gpustack.py                 # CLI 入口（仅标准库，零依赖）
+│       └── gpustack_cli/               #   模块：config / http / output / resolve / cli
+│           └── commands/               #   models / instances / routes / workers /
+│                                       #   resources / model_files / api_keys / benchmarks / inference / raw
+├── skills/gpustack-manager-en/SKILL.md # 英文入口（251 行，指向中文 references）
+├── docs/DESIGN-CONTRACT.md             # 设计契约
 ├── skills.sh.json                      # skills.sh 页面分组
 └── .github/workflows/validate-skills.yml  # CI：frontmatter、行数、仅标准库、无明文密钥
 ```
+
+### 各文件行数（2026-11-30）
+
+| 文件 | 行数 | 说明 |
+|---|---|---|
+| `SKILL.md`（中文） | 267 | 必读入口，只放操作文本 |
+| `skills/gpustack-manager-en/SKILL.md` | 251 | 英文入口 |
+| `references/endpoints-tags.md` | **421** | 唯一逼近上限的文件，再加端点需按 tag 拆分 |
+| `references/pitfalls.md` | 400 | 35 条坑 |
+| `references/schemas.md` | 305 | |
+| `references/playbooks.md` | 281 | 13 条剧本 |
+| `references/vram-budget.md` | 228 | |
+| `references/safety.md` | 121 | 安全边界 + prompt injection |
+| `references/curl.md` | 118 | 手写 curl 片段 |
+| `references/endpoints.md` | 132 | 调用约定 + 可用性总表 |
+| `scripts/.../commands/models.py` | 449 | 全仓库最大的代码文件 |
+
+### 读哪个
+
+| 场景 | 读 |
+|---|---|
+| 执行一个完整动作序列（部署/改参/排障/回滚/发 key） | `playbooks.md` |
+| 排障前 | `pitfalls.md`（35 条实测坑） |
+| 执行写操作前 / 处理日志与模型输出前 | `safety.md` |
+| 调显存、多模型共存、Custom 后端 claim | `vram-budget.md` |
+| 查字段名、枚举值、categories 归属 | `schemas.md` |
+| 查端点是否运行时可用 | `endpoints.md` 的可用性总表 |
 
 ## 环境与验证
 
