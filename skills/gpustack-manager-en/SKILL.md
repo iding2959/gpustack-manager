@@ -196,6 +196,10 @@ This section keeps only the highest-frequency, highest-debug-cost ones.
 6. **`*/dashboard` endpoints are 302 redirects to Grafana, not JSON.** Use curl `-i`, never `| jq`, never `-L`.
 7. **【2.3.1】Two kinds of 404 must be told apart.** `{"detail":"Not Found"}` = route not mounted; `{"error":{"message":"Model not found"}}` = route exists, resource missing. Check the runtime-availability table in `references/endpoints.md`.
 8. **The scheduler does not retry after a worker restarts.** `pending` stays pending; drive `replicas` to 0 and back up.
+9. **`categories` auto-inference is often wrong.** ASR / language-ID / diarization get written as `llm`, so they are missing from the speech section of the UI (see the "categories" section in `../gpustack-manager/references/schemas.md`).
+10. **Multi-model on one GPU requires `sum(util) ≤ 1.0`.** The scheduler sums claims; free memory in `nvidia-smi` does not help (see `../gpustack-manager/references/vram-budget.md`).
+11. **Custom-backend VRAM claims are estimated, badly inflated, and must be corrected by hand.** Built-in backends compute `util × total VRAM` exactly; a Custom backend has no util, so gpustack estimates from the **model file size** with a 2 GiB floor — measured: 5 audio models declared 16.22 GiB while actually using 4.39 GiB. Fix with `PUT /v2/model-instances/{id}` on `computed_resource_claim` (no workload rebuild, no outage); see the "Custom" section of `../gpustack-manager/references/vram-budget.md`.
+12. **Troubleshoot with `log-options` to tell log sources apart.** vLLM errors live in the `kind=workload` (Engine) container, not the preparation log; logs from the previous round are gone after an instance is rebuilt (`previous=true` returns 404). Do not grep for one keyword — `tail -40` the raw end first (see `pitfalls.md` §5.34).
 
 Topic index (see `../gpustack-manager/references/pitfalls.md`):
 

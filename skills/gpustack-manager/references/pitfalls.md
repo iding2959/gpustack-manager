@@ -1,7 +1,7 @@
 # GPUStack 踩坑清单（pitfalls）
 
 **何时读这个文件**：调 API 出现 422/500/404、启停模型不生效、`/v1` 调不通、分页漏数据、日志行数对不上时，先读这里再改代码。
-共 **33 条**（§5.1–§5.33），每条都标了 `[openapi]`（从 OpenAPI/schema 推出）或 `[实测]`（对真实实例发的请求验证）。
+共 **34 条**（§5.1–§5.34），每条都标了 `[openapi]`（从 OpenAPI/schema 推出）或 `[实测]`（对真实实例发的请求验证）。
 版本覆盖：v2.2.0 / v2.2.3 / **v2.3.1**（v2.3.1 相关条目以「2.3.1」标注，基线实例 `192.168.0.21:19980`）。
 配套文件：`endpoints.md`（路径与参数）、`schemas.md`（字段含义）、`curl.md`（可直接跑的片段）。
 
@@ -263,4 +263,68 @@ v2.3.1 新增：
 写配置时容易连带踩的另一个坑：`--backend-parameter` 是**整体替换**而非追加，
 所以改参前必须先 `models get` 看清现有全部 flag，否则一次 PUT 会把没列出的参数全部抹掉。
 
-**统计**：本文件覆盖 33 条坑（§5.1–§5.33）。上线前最容易踩、排查成本最高的四条：§5.19（ModelRoute 决定 `/v1` 可见性）、§5.20（PUT 定位字段）、§5.27（两种 404 要分清）、§5.28（探端点要用真实 id）。
+
+### 5.34 排障必须先 `log-options`：分清「准备日志」和「引擎日志」，并能取历史轮次
+
+看日志最容易犯的错：直接拉 `instances logs` 看到一大段就以为全了，实际上
+**vLLM 的报错和启动参数在另一个容器里**，而且实例重建后旧轮次的日志会丢。
+
+`GET /v2/model-instances/{id}/log-options` 会列出这台实例在 worker 上的**所有日志来源**：
+
+```bash
+curl -s -b $CK "$BASE/v2/model-instances/$ID/log-options" | jq -r '
+  .workers[] | .restarts[] |
+  {restart_count, previous, started_at,
+   sources: [.sources[] | select(.available) | {kind, label, id}]}'
+```
+
+| `kind` | `label` | 内容 |
+|---|---|---|
+| `preparation` | Preparation | 模型文件准备、镜像解析、容器创建 |
+| `workload` | **Engine** | **vLLM 进程本身：`non-default args`、权重加载、KV 分配、ValueError 全在这里** |
+
+取法（`source` 必须配 `worker_id`，且不能和 `container_name` / `previous` 同用）：
+
+```bash
+# 精确取 Engine 日志（真正的报错在这里）
+curl -s -b $CK "$BASE/v2/model-instances/$ID/logs" \
+  --data-urlencode "source=<sources[].id>" -G -d worker_id=1 -d tail=200
+
+# 按容器名取
+curl -s -b $CK "$BASE/v2/model-instances/$ID/logs?container_name=default&tail=200"
+
+# 分页：offset / limit（limit 默认 1000，大日志要翻页才看得全）
+curl -s -b $CK "$BASE/v2/model-instances/$ID/logs?offset=0&limit=1000"
+```
+
+**关键限制：`previous=true` 在实例重建后返回 `404 Requested round logs are unavailable`。**
+旧实例一旦被回收日志就没了 —— 所以要抓启动失败的原因，必须在**那一轮实例还活着时**抓到，
+或者干脆去 worker 上 `docker logs <容器>`（容器可能还在）。
+
+#### 排障顺序（别再瞎等）
+
+1. `instances list --model <m>` 拿**当前**实例 id —— stop/start 后 id 必变，别用旧的
+2. 看 `state`：`running` 就别再拉日志了；`error` 才需要日志
+3. `log-options` 找到 `kind=workload` 的 source
+4. 按 source 取日志，**先看最后 20 行**（报错在尾部，不在开头）
+5. 找 `ValueError` / `non-default args` / `Available KV cache` 三个锚点
+
+**不要用 `| grep 关键词` 过滤后只看结果** —— `RuntimeError: Engine core initialization failed`
+在 traceback 最后一行，`ValueError` 在它上面几十行，grep 一个词很容易两者全漏。
+先 `tail -40` 看原始尾部，再决定过滤什么。
+
+#### 启动校验失败的两个数字（vLLM 会直接告诉你）
+
+```
+ValueError: To serve at least one request with the model's max seq len (8192),
+(1.0 GiB KV cache is needed, which is larger than the available KV cache memory (0.83 GiB).
+Based on the available memory, the estimated maximum model length is 6816.
+```
+
+三句话分别回答：目标 max_len 要多少 KV、实际只给了多少、**在现有预算下最多能支持多少 max_len**。
+按这个反推 `util_min = (固定开销 + 单请求KV) / 卡总量`，详见 `vram-budget.md`。
+
+实测样例（hy-mt2-7B-FP8 on L4 23.99 GiB）：权重 7.49 GiB，固定开销实测 8.77 GiB，
+8192 需 1.0 GiB KV → 最小 util = (8.77+1.0)/23.99 = **0.407**；util 0.40 差一点就失败，0.45 正常。
+
+**统计**：本文件覆盖 34 条坑（§5.1–§5.34）。上线前最容易踩、排查成本最高的四条：§5.19（ModelRoute 决定 `/v1` 可见性）、§5.20（PUT 定位字段）、§5.27（两种 404 要分清）、§5.28（探端点要用真实 id）。

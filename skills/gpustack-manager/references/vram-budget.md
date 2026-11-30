@@ -129,3 +129,100 @@ Based on the available memory, the estimated maximum model length is 18880.
 ```
 
 典型收窄幅度：ASR 16384、embedding/reranker 8192、小对话模型 32768。
+
+## 自定义后端（Custom）：claim 是估的，必须手动核对
+
+这一节单独讲，因为**自定义后端的显存声明最不准，也最容易被忽略**。
+
+### 两类后端的 claim 算法完全不同
+
+| 后端 | claim 怎么来 | 能调到多准 |
+|---|---|---|
+| **vLLM / SGLang** 等内置后端 | `vram_utilization × 卡总显存`，由 `--gpu-memory-utilization` 精确控制 | 精确 |
+| **Custom**（自建镜像 + `run_command`） | **gpustack 按模型文件大小估算**，且有 2 GiB 下限 | ❌ 没有 util 参数，只能事后改 claim |
+
+实测（186 L4，5 个 Custom 音频模型）：
+
+| 模型 | 模型文件 | claim | 倍数 | 实际占用 |
+|---|---|---|---|---|
+| mms-lid-256 | 3.60 GiB | 6.32 GiB | 1.76x | 2.25 GiB |
+| omniasr-uyghur | 1.33 GiB | 3.46 GiB | 2.60x | 0.90 GiB |
+| nemotron-3-diarization | 0.55 GiB | 2.44 GiB | 4.44x | 0.56 GiB |
+| redimnet2-b6 | 0.05 GiB | **2.00 GiB** | 触及 2 GiB 下限 | 0.34 GiB |
+| enhancer_stage2 | 0.66 GiB | **2.00 GiB** | 触及 2 GiB 下限 | 0.34 GiB |
+| **合计** | 6.19 GiB | **16.22 GiB** | — | **4.39 GiB** |
+
+声明 16.22 GiB，实际只用 4.39 GiB —— **虚占 11.8 GiB**。小模型吃 2 GiB 下限最亏
+（redimnet2 文件才 50 MiB，实际 344 MiB，却声明 2 GiB）。
+
+对照 vLLM 侧：L40 上 qwen3.8 `util 0.68 × 47.99 = 32.63 GiB`，与 claim 完全一致，无需额外干预。
+
+### 后果：调度器按 claim 拒绝，`nvidia-smi` 有空也不算
+
+超订后新模型会被判定「无可用显存」，即使 `nvidia-smi` 显示还空着几 GiB。
+典型案例：L4 声明 16.22/23.99 GiB（只剩 7.77），而 hy-mt2 权重需 7.57 GiB，装不进去；
+但真实占用只有 4.87 GiB，物理上完全够。
+
+### 修改方法（实测有效，实例不中断）
+
+`computed_resource_claim` 是**实例级可写字段**：
+
+```
+PUT /v2/model-instances/{id}
+{
+  "source": "local_path",
+  "name": "<实例名>", "model_name": "<模型名>",
+  "local_path": "<路径>",                  ← 必带，漏了报 422
+  "computed_resource_claim": {
+    "is_unified_memory": false,
+    "offload_layers": null, "total_layers": null,
+    "ram": 2147483648,
+    "vram": {"0": <字节数>},                ← key 是 GPU 序号
+    "tensor_split": null,
+    "vram_utilization": 0.0                 ← Custom 后端恒为 0
+  }
+}
+```
+
+**必带三件套**：`source` / `name` / `model_name`；`source=local_path` 时**还要带 `local_path`**，
+否则 422 `local_path must be provided when source is 'local_path'`。
+
+```bash
+# 现成写法：读实例 → 改 vram → 原样 PUT 回
+info=$(curl -s -b $CK "$BASE/v2/model-instances/$ID")
+curl -s -b $CK -X PUT "$BASE/v2/model-instances/$ID" -H 'Content-Type: application/json' \
+  -d "{\"source\":\"local_path\",
+       \"name\":$(echo "$info" | jq .name),
+       \"model_name\":$(echo "$info" | jq .model_name),
+       \"local_path\":$(echo "$info" | jq .local_path),
+       \"computed_resource_claim\":{\"is_unified_memory\":false,\"offload_layers\":null,
+         \"total_layers\":null,\"ram\":2147483648,\"vram\":{\"0\":644245094},
+         \"tensor_split\":null,\"vram_utilization\":0.0}}"
+```
+
+### 设成多少？
+
+按**实际占用**给，留 20~30% 余量即可，别贴死：
+
+```bash
+nvidia-smi -i <idx> --query-compute-apps=pid,used_memory --format=csv
+```
+
+实测下调后效果（L4）：
+
+| | 调整前 | 调整后 |
+|---|---|---|
+| L4 allocated | 16.22 GiB | **5.60 GiB** |
+| 5 个实例状态 | running | **running（全程未中断）** |
+| 腾出的可声明空间 | — | **10.6 GiB** |
+
+**PUT 只改声明值，不重建 workload**，所以服务不会中断 —— 这点和改 `backend_parameters`
+（必须 stop+start）完全不同。
+
+### 注意：改的是「实例」不是「模型」
+
+`computed_resource_claim` 挂在实例上，**模型层没有这个字段**：
+
+- `models get` / `PUT /v2/models/{id}` 里找不到它
+- 实例一旦被 stop+start 重建，会按原估算重新算回来 → **需要重新 PUT 一次**
+- gpustack 重启后是否保留，取决于它是否重新拉取 worker 上报的 claim，建议重启后核对一次

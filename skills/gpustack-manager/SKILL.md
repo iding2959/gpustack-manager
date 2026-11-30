@@ -67,7 +67,7 @@ ID  名称              副本(ready/total)  后端                     来源  
 | `references/endpoints.md` | 调用约定（鉴权/分页/包裹形态/错误格式）+ 高频端点速查 + **运行时可用性总表** |
 | `references/endpoints-tags.md` | 要查某个具体端点的方法/路径/参数，或确认它属于哪个 tag（271 个 operation 逐条） |
 | `references/schemas.md` | 要确认字段名、枚举值、必填项（ModelCreate/ModelUpdate/Worker/Revision 等） |
-| `references/pitfalls.md` | **排障前必读**：33 条坑的完整清单 + 实测证据（本文件只留高频条目） |
+| `references/pitfalls.md` | **排障前必读**：34 条坑的完整清单 + 实测证据（本文件只留高频条目） |
 | `references/safety.md` | **执行写操作前 / 处理日志与模型输出前必读**：影响面矩阵、密钥、prompt injection 防护 |
 | `references/vram-budget.md` | 要按显存反推 `--gpu-memory-utilization` / 保住指定上下文长度时 |
 | `references/curl.md` | 需要手写 curl 或脱离 CLI 调用时 |
@@ -203,7 +203,7 @@ python3 scripts/gpustack.py models create --dry-run \
 
 ## 5. 关键坑
 
-按踩到频率排序。**完整 33 条 + 复现命令 + 实测证据**在 `references/pitfalls.md`。
+按踩到频率排序。**完整 34 条 + 复现命令 + 实测证据**在 `references/pitfalls.md`。
 
 1. **worker 没挂 `/var/run/docker.sock` → 容器起不来。** 模型卡 `scheduled`，日志 `No available deployer`。最高频。
 2. **`local_path` 必须是 worker 容器内可见的路径。** 默认 compose 只挂 `/var/lib/gpustack`，`/mnt/models` 不存在 → 永远卡 `scheduled`。
@@ -215,8 +215,9 @@ python3 scripts/gpustack.py models create --dry-run \
 8. **【2.3.1】两种 404 必须分清。** `{"detail":"Not Found"}` = 路由没挂；`{"error":{"message":"Model not found"}}` = 路由在、资源不存在。
 9. **worker 重启后调度器不自动重试。** `pending` 会一直 pending，`replicas` 压 0 再拉起才触发重调度。
 10. **多模型同卡要算 `sum(util) ≤ 1.0`。** 调度器看 claim 之和，`nvidia-smi` 有空闲也没用（见 `vram-budget.md`）。
-11. **`/v2/models` 按 principal 过滤，admin key 也看不到别人的模型。** 列表为空不等于没有模型，优先用账号密码登录。
-12. **`instances logs --tail` 按日志块返回，不是行数。** 要精确行数用 `| tail -n N`。
+11. **自定义后端（Custom）的显存 claim 是估的，虚高严重，必须手动核对。** 内置后端按 `util × 卡总量` 精确算，Custom 后端没有 util，gpustack 按**模型文件大小**估算且有 2 GiB 下限——实测 5 个音频模型声明 16.22 GiB 实际只用 4.39 GiB。用 `PUT /v2/model-instances/{id}` 改 `computed_resource_claim` 可下调（不重建、不中断），详见 `vram-budget.md` 的「自定义后端」一节。
+12. **`/v2/models` 按 principal 过滤，admin key 也看不到别人的模型。** 列表为空不等于没有模型，优先用账号密码登录。
+13. **排障先 `log-options` 分清日志来源。** vLLM 的报错在 `kind=workload`(Engine) 容器里，不在 preparation 日志；实例重建后旧轮次日志丢失（`previous=true` 会 404）。别只 grep 关键词，先 `tail -40` 看原始尾部（见 `pitfalls.md` §5.34）。
 
 按主题查完整清单（`references/pitfalls.md`）：
 
