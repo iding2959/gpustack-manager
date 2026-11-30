@@ -4,7 +4,7 @@ description: "GPUStack v2.2.x / v2.3.x 集群运维与推理服务管理指南�
 license: MIT
 metadata:
   author: iding2959
-  version: "0.2.0"
+  version: "0.3.0"
   language: zh
 ---
 
@@ -63,6 +63,7 @@ ID  名称              副本(ready/total)  后端                     来源  
 
 | 文件 | 什么时候读 |
 |---|---|
+| **`references/playbooks.md`** | **要执行一个完整动作序列时（部署/改参/排障/回滚/发 key）——最常翻的一个** |
 | `references/endpoints.md` | 调用约定（鉴权/分页/包裹形态/错误格式）+ 高频端点速查 + **运行时可用性总表** |
 | `references/endpoints-tags.md` | 要查某个具体端点的方法/路径/参数，或确认它属于哪个 tag（271 个 operation 逐条） |
 | `references/schemas.md` | 要确认字段名、枚举值、必填项（ModelCreate/ModelUpdate/Worker/Revision 等） |
@@ -113,8 +114,8 @@ SKILL.md 只放「让 Agent 会正确操作」的最小集；细节一律去 ref
 | `api-keys list/get/create/delete` | key 管理；create 的**明文只返回一次**，delete 需 `--yes` |
 | `benchmarks list/get/logs/create/state/delete` | 压测；**create 会真打流量**，需实例名 + `--dataset-name` |
 | `backends list` | 推理后端与 `default_version`（版本随实例变化，别硬编码） |
-| `routes list/get/create/delete` | 模型路由；**`/v1` 推理的前置条件**（见 4.7），delete 需 `--yes` |
-| `model-files list/get/create/delete` | 模型文件登记、下载进度、详情（含 `state_message`）、删除（需 `--yes`） |
+| `routes list/get/create/delete` | 模型路由；**`/v1` 推理的前置条件**（playbook 4.7），delete 需 `--yes` |
+| `model-files list/get/create/delete` | **已登记的模型文件**（部署前先查它，别去翻磁盘）；`state=ready` 才可用，`error` 看 `state_message`，删除需 `--yes` |
 
 ### 3.2 模型生命周期
 
@@ -126,7 +127,7 @@ SKILL.md 只放「让 Agent 会正确操作」的最小集；细节一律去 ref
 | `models start <name\|id> [-r N] [--dry-run]` | PUT /v2/models/{id} | `models start qwen35-9b-local -r 1` |
 | `models stop <name\|id> [--dry-run]` | PUT /v2/models/{id} | `models stop qwen35-9b-local` |
 | `models scale <name\|id> -r N [--dry-run]` | PUT /v2/models/{id} | `models scale qwen35-9b-local -r 2` |
-| `models update <name\|id> [--backend-parameter ...] [--env K=V] [--dry-run]` | PUT /v2/models/{id} | 改参，见 4.3.1 |
+| `models update <name\|id> [--backend-parameter ...] [--env K=V] [--dry-run]` | PUT /v2/models/{id} | 改参，见 playbook 4.3 |
 | `models delete <name\|id> --yes` | DELETE /v2/models/{id} | `models delete old-model --yes` |
 
 `start`/`stop`/`scale`/`update` 都是同一个 PUT。`start`/`stop`/`scale` 只改 `replicas`（stop 即 0）；
@@ -153,282 +154,69 @@ OpenAPI 的 `ModelUpdate` required 只写 `source`+`name`，这层是按 source 
 
 `chat` 默认打印回复正文 + `tokens: prompt=… completion=… total=…`；`--json` 打印完整响应（`.choices[0].message.content`），与 `--stream` 同给时以 `--json` 优先。
 
-### 3.4 models create 参数
-
-| 参数 | 说明 |
-|---|---|
-| `--name NAME` | 必填，模型名（`/v1` 里的 model 字段） |
-| `--source {huggingface,model_scope,local_path}` | 必填。**没有** `ollama_library` |
-| `--hf-repo-id` / `--hf-filename` / `--ms-model-id` / `--ms-file-path` | 按 source 选：HuggingFace / ModelScope 的仓库与可选单文件 |
-| `--local-path PATH` | `source=local_path` 时用，必须是 **worker 容器内可见**路径 |
-| `--backend NAME` | 后端**显示名**（来自 `backends list`）：内置 `vLLM`/`SGLang`/`MindIE`/`VoxBox`，**v2.3.1 起也接受自定义名**（如 `bge-custom`、`pyannote-diarization:1.0.1-custom`） |
-| `--backend-version VER` | 不传取 `default_version`。**别硬编码**：v2.2.3 的 vLLM 是 `0.25.1`，v2.3.1 是 `0.33.0` |
-| `--replicas N` | 副本数，默认 1；可为 0（只建定义不起实例） |
-| `--gpu-selector JSON` | 指定卡：`'{"gpu_ids":["<worker>:cuda:<idx>"]}'`（id 取自 `gpus list --json`）；只指定数量：`'{"gpus_per_replica": 1}'`。实测按 gpu_ids 部署后实例 `gpu_indexes` 就是指定的那张卡 |
-| `--backend-parameter "--flag value"` | 可重复；一次给 flag 与值（内部按 shell 词法拆分） |
-| `--cluster-id N` | 不传自动取 `is_default=true` 的集群 |
-| `--dry-run` | 只打印将要提交的请求体，不发请求（部署前必用） |
-
-其余（`--worker-selector`、`--image-name`、`--placement-strategy`、`--cpu-offloading`、`--distributed-inference`、`--env`、`--description`）语义见 `references/schemas.md` 的 ModelCreate 一节。
-
-最小可用例子：
+### 3.4 models create
 
 ```bash
-python3 scripts/gpustack.py models create \
-  --name qwen35-9b-local \
-  --source local_path --local-path /mnt/models/Qwen3.5-9B \
-  --backend vLLM \
-  --replicas 1 \
-  --gpu-selector '{"gpus_per_replica": 1}' \
-  --backend-parameter "--max-model-len 8192" --dry-run
-```
-
-去掉 `--dry-run` 才会真正创建。
-
-## 4. 典型任务剧本
-
-### 4.1 部署 HuggingFace 模型（完整序列）
-
-```bash
-# 1) 先 dry-run 看请求体，再去掉 --dry-run 执行（cluster_id 由 CLI 自动解析为默认集群）
 python3 scripts/gpustack.py models create --dry-run \
-  --name qwen3-8b --source huggingface --hf-repo-id Qwen/Qwen3-8B \
-  --backend vLLM --replicas 1 --gpu-selector '{"gpus_per_replica": 1}' \
-  --backend-parameter "--max-model-len 8192"
-
-# 2) 轮询实例直到 running（见 4.4）；就绪后先建 route 再冒烟（没路由 /v1 看不到模型，见 4.7）
-python3 scripts/gpustack.py routes create --name qwen3-8b --model qwen3-8b
-python3 scripts/gpustack.py --timeout 120 chat --model qwen3-8b --prompt "1+1=?" --max-tokens 32
-```
-
-状态机：`pending` → `scheduled` → `downloading` → `starting` → `running`。`downloading` 阶段 `download_progress` 可能已是 100 而 `state` 仍是 `downloading`（状态机滞后，别判失败）；`starting` 阶段大模型加载权重实测要 3~10 分钟。
-
-### 4.2 部署本地模型（local_path）
-
-```bash
-# 前提：worker 容器挂载了模型目录（见 `pitfalls.md` §5.15）
-python3 scripts/gpustack.py models create \
-  --name qwen35-9b-local --source local_path --local-path /mnt/models/Qwen3.5-9B \
+  --name <model> --source local_path --local-path /mnt/models/<dir> \
   --backend vLLM --replicas 1 \
-  --gpu-selector '{"gpus_per_replica": 1}'
+  --gpu-selector '{"gpus_per_replica": 1}' \
+  --backend-parameter "--max-model-len 8192"
 ```
 
-`--gpu-selector` 建议显式给，否则调度器仅按显存需求自行挑卡，放置不稳定。
+先去 `--dry-run` 看请求体，去掉才真正创建。几个必守点：
 
-**不要硬编码 `--backend-version`**：不传就取该后端的 `default_version`（v2.2.3 的 vLLM 是 `0.25.1`，v2.3.1 是 `0.33.0`）。需要钉版本时先 `backends list` 查当前值。
+- `--source` 只有 `huggingface` / `model_scope` / `local_path`（**没有** `ollama_library`）
+- `--backend` 传**显示名** `vLLM`/`SGLang`/`MindIE`/`VoxBox`，传小写可能落到错误后端
+- `--backend-version` 别硬编码，不传取 `default_version`（随实例变化）
+- `--gpu-selector` 只认 `{gpu_ids?, gpus_per_replica?}`，旧写法 `{"nvidia.com/gpu":1}` 会被静默丢弃
+- `--backend-parameter` 一次给 flag 与值，可重复；**整体替换语义**，改参前先 `models get` 看全现有参数
 
-### 4.3 扩缩容 / 停机 / 恢复 / 改参
+全部 33 个字段与枚举见 `references/schemas.md` 的 ModelCreate 一节。
 
-```bash
-python3 scripts/gpustack.py models scale qwen3-8b -r 2    # 扩到 2 副本；stop 即 replicas=0
-python3 scripts/gpustack.py models start qwen3-8b -r 1    # 恢复：重建实例，实例 id 会变
+## 4. 剧本索引
 
-# 改后端参数（先看清现有 backend_parameters / env / gpu_selector）
-python3 scripts/gpustack.py models get <model>
-python3 scripts/gpustack.py models update <model> \
-  --backend-parameter "--max-model-len 262144" \
-  --backend-parameter "--gpu-memory-utilization 0.68" \
-  --env VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0 --dry-run
-python3 scripts/gpustack.py models stop  <model>        # ← PUT 不重建实例，必须 stop+start
-python3 scripts/gpustack.py models start <model> -r 1
-python3 scripts/gpustack.py instances logs <新id> --tail 300 | grep -E "gpu_memory_utilization|Available KV cache"
+**具体操作序列全部在 `references/playbooks.md`**（可直接复制），这里只列「什么场景看哪条」。
 
-# 就绪度以 ready_replicas/replicas 为准
-python3 scripts/gpustack.py --json models list | jq -r '.items[] | "\(.name)\t\(.ready_replicas)/\(.replicas)"'
-```
+| 我要做什么 | 看 playbook |
+|---|---|
+| 部署 HuggingFace / ModelScope 模型 | 4.1 |
+| 部署本地路径模型（local_path） | 4.2 |
+| 扩缩容 / 停机 / 恢复 / **改后端参数** | 4.3 |
+| 实例起不来，看日志排障 | 4.4 |
+| worker 进出维护模式 | 4.5 |
+| 冒烟测试（chat / embeddings） | 4.6 |
+| 让模型出现在 `/v1`（model route） | 4.7 |
+| 全量巡检集群 | 4.8 |
+| 把模型钉到指定卡 / 登记模型文件 | 4.9 |
+| **部署前先查已登记模型文件** | 4.9.1 |
+| 接入自定义后端（自建镜像） | 4.10 |
+| 版本回滚 / 重启（v2.3.1） | 4.11 |
+| worker 打标签 / 集群拓扑（v2.3.1） | 4.12 |
+| 发 API key（scope / 时效 / 白名单） | 4.13 |
 
-**`PUT /v2/models/{id}` 只改数据库记录，不重建运行中的实例** `[实测]`：改完 `models get` 立刻显示新值，
-但实例日志里的 `non-default args` 还是旧的，很容易误判「参数没生效」。`--backend-parameter ""` 表示显式清空。
+三条每次都会用到的判断，直接记在这里：
 
-要「显存尽量小但保住 N tokens 单请求」时，vLLM 的 `ValueError` 会直接给出两个边界数字（单请求 KV 需求、
-固定开销），下界 = `(固定开销 + 单请求KV) / 卡总显存`。实测 L40 跑 27B NVFP4：util 0.9 占 43044 MiB，
-util **0.68** 占 **32058 MiB**，仍通过 260,058 tokens 单请求。
-**完整公式、对照表、长请求验收脚本见 `references/vram-budget.md`。**
-
-### 4.4 实例日志排障
-
-```bash
-# 按模型名定位实例（stop/start 后 id 会变，别用旧 id）
-python3 scripts/gpustack.py --json instances list --model qwen3-8b \
-  | jq -r '.items[] | "\(.id)\t\(.state)\t\(.worker_name)\t\(.port)"'
-
-# 拉日志（--tail 按日志块返回，要精确行数就接 | tail -n；--follow 持续跟踪）
-python3 scripts/gpustack.py instances logs <id> | tail -n 200
-```
-
-判读顺序：
-
-1. `state=pending` → 读 `state_message`，通常是 `No suitable workers` / `Matched 0/1 workers by READY status`，属调度问题。
-2. `state=scheduled` 但容器一直起不来 → 查 worker 是否挂了 `docker.sock`（第 5 章第 2 条 / `pitfalls.md` §5.15）。
-3. `state=starting` 超过十分钟 → 看日志里 vLLM 是否在加载权重/编译；`Loading weights took …` 属正常。
-4. `state=running` 但 `/v1` 报错 → 先确认模型名与 `/v1/models` 是否一致，再直接打实例。
-
-### 4.5 worker 维护
-
-```bash
-python3 scripts/gpustack.py workers maintenance 1 --enable  --message "换驱动"
-python3 scripts/gpustack.py workers maintenance 1 --disable
-
-python3 scripts/gpustack.py --json workers list \
-  | jq -r '.items[] | "\(.name)\t\(.state)\tmaintenance=\(.maintenance.enabled)"'
-```
-
-维护模式是**线上影响**操作：该节点不再调度新实例，其上现有推理会中断。执行前用 `instances list` 确认影响面，并取得人类确认。`--message` 会写进维护原因，排障时有用。
-
-### 4.6 冒烟测试
-
-```bash
-python3 scripts/gpustack.py chat --model qwen3-8b --prompt "用一句话说明你是谁" --max-tokens 64
-python3 scripts/gpustack.py --json chat --model qwen3-8b --prompt "hi" | jq -r '.choices[0].message.content'
-python3 scripts/gpustack.py chat --model qwen3-8b --prompt "写三行诗" --stream
-python3 scripts/gpustack.py --json embeddings --model <embedding-model> --input "hello" | jq '.data[0].embedding | length'
-```
-
-冒烟前确认两件事：`/v1/models` 与 `/v2/models` **不同源**；且 `/v1` 只暴露**有 model route** 的模型。实测模型 `1/1 ready`、实例 `running`，没建路由时 `/v1/models` 仍是 `{"data":[]}`、`chat` 报 `404 Model not found`——先查实例状态再查路由（见 4.7），别以为模型名写错。
-
-### 4.7 部署后对外暴露推理（model route）
-
-`/v1` 不进 `routes` 就看不到模型：**模型 ready ≠ 可推理**。完整链路：
-
-```bash
-# 1) 等 ready：副本就绪数追上总副本数，实例 running
-python3 scripts/gpustack.py --json models list | jq -r '.items[] | "\(.name)\t\(.ready_replicas)/\(.replicas)"'
-python3 scripts/gpustack.py --json instances list --model qwen3-8b | jq -r '.items[] | "\(.id)\t\(.state)"'
-
-# 2) 建路由把模型挂到 /v1（--dry-run 先看请求体）
-python3 scripts/gpustack.py routes create --dry-run --name qwen3-8b --model qwen3-8b --weight 1
-python3 scripts/gpustack.py routes create --name qwen3-8b --model qwen3-8b --weight 1
-
-# 3) 核对路由与 /v1 可见性
-python3 scripts/gpustack.py routes get qwen3-8b     # 看 targets / ready_targets
-curl -s -H "Authorization: Bearer $GPUSTACK_API_KEY" "$GPUSTACK_BASE_URL/v1/models" | jq -r '.data[].id'
-
-# 4) 冒烟；下掉路由模型立即从 /v1 消失
-python3 scripts/gpustack.py --timeout 120 chat --model qwen3-8b --prompt "1+1=?" --max-tokens 32
-python3 scripts/gpustack.py routes delete qwen3-8b --yes
-```
-
-实测：建路由前 `/v1/models` 为空、chat 404；建完立刻列出并 chat 成功。路由关键字段 `name` / `targets` / `ready_targets` / `access_policy`——`ready_targets=0` 说明目标模型没就绪。
-
-### 4.8 全量巡检
-
-```bash
-for c in clusters list models list instances list workers list gpus list; do
-  echo "== $c"; python3 scripts/gpustack.py $c; done
-
-# 用量：CLI 缺省取最近 30 天；显式区间更可控
-python3 scripts/gpustack.py usage summary --start-date 2026-10-20 --end-date 2026-11-19
-
-# GPU 显存占用（字节 → GiB）
-python3 scripts/gpustack.py --json gpus list \
-  | jq -r '.items[] | "\(.worker_name)\t\(.index)\t\(.name)\t\((.memory.allocated/1073741824|floor))/\((.memory.total/1073741824|floor))GiB"'
-```
-
-### 4.9 指定某张卡部署 / 登记模型文件
-
-```bash
-# 1) 找出空闲卡（allocated=0 且利用率低）；id 形如 <worker_name>:cuda:<idx>
-python3 scripts/gpustack.py --json gpus list \
-  | jq -r '.items[] | select(.memory.allocated==0) | "\(.id)\t\(.name)\t\(.memory.used)"'
-
-# 2) 用 gpu_ids 把模型钉到指定卡（实测：实例 gpu_indexes 就是这张卡）
-python3 scripts/gpustack.py models create --name probe-pin \
-  --source local_path --local-path /mnt/models/<dir> --backend vLLM \
-  --gpu-selector '{"gpu_ids":["<worker>:cuda:<idx>"]}' --replicas 1
-
-# 3) 核对落点：worker_name + gpu_indexes
-python3 scripts/gpustack.py --json instances list --model probe-pin \
-  | jq -r '.items[] | "\(.state)\t\(.worker_name)\t\(.gpu_indexes)"'
-
-# 4) 登记模型文件（按 worker 去重；路径不存在→state=error）
-python3 scripts/gpustack.py model-files create --source local_path \
-  --local-path /mnt/models/<dir> --worker-id <worker_id>
-```
-
-### 4.10 自定义后端（自建镜像）
-
-GPUStack 允许把自建镜像注册成后端（`backend_name` 是自定义名，如 `xxx-custom`）。管理面只关心三件事：**版本→镜像映射、镜像在不在目标 worker 上、跑起来落在哪张卡**。
-
-```bash
-# 1) 有哪些自定义后端、每个版本对应哪个镜像
-python3 scripts/gpustack.py --json raw GET /v2/inference-backends \
-  | jq -r '.items[] | "\(.id)\t\(.backend_name)\t\(.version_configs|keys|join(","))"'
-python3 scripts/gpustack.py --json raw GET /v2/inference-backends/<id> \
-  | jq -r '.version_configs | to_entries[] | "\(.key)\t\(.value.image_name)\t\(.value.run_command)"'
-
-# 2) 部署：--backend 传 backend_name，--backend-version 传 version_configs 的 key
-#    映射里没有的镜像名，用 --image-name 覆盖
-python3 scripts/gpustack.py models create --name <model> \
-  --source local_path --local-path /mnt/models/<dir> \
-  --backend <backend_name> --backend-version <version> \
-  --gpu-selector '{"gpu_ids":["<worker>:cuda:<idx>"]}' --replicas 1
-
-# 3) 核对落点与状态
-python3 scripts/gpustack.py --json instances list --model <model> \
-  | jq -r '.items[] | "\(.state)\t\(.worker_name)\t\(.gpu_indexes)"'
-```
-
-三条管理事实：镜像名只来自后端配置（`version_configs[version].image_name`）；worker 本地没有会尝试拉取，拉不到则 `error` 并反复重试；服务由后端自己的 `run_command` 启动（端口经 `{{port}}` 注入），起来后同样要建 route。**判定能不能部署** = 版本映射 + 目标 worker 的 `docker images`，对得上就能起。
-
-模型文件唯一键 `(local_path, worker_id)`：重复登记 **409**，路径不存在 → `state=error`。收尾顺序：**先删 route（对外断流）再删 model**，否则调用方会先 404。
-
-### 4.11 【v2.3.1】模型版本、回滚与重启
-
-```bash
-# 版本历史（perPage 默认 20）与单个版本的完整 spec（含当时的 replicas）
-python3 scripts/gpustack.py raw GET /v2/models/1/revisions | jq -r '.items[]|"\(.revision)\t\(.created_at)"'
-python3 scripts/gpustack.py raw GET /v2/models/1/revisions/1 | jq -r '.spec'
-
-# 回滚：先预演差异（changed=false 说明无变化），再执行；回滚后实例重建、id 会变
-python3 scripts/gpustack.py raw POST /v2/models/1/rollback --data '{"target_revision":1}'
-# 重启（比 stop+start 少一次状态机往返；spec_digest 变了说明 spec 也被改过）
-python3 scripts/gpustack.py raw POST /v2/models/1/restart
-```
-
-**回滚把 `spec` 整体切回旧 revision，而 `replicas` 就在 spec 里**——回滚到"当时 3 副本"的版本会把副本数一起改回 3。执行前必须先 `rollback-preview` 看 `changes`。
-
-### 4.12 【v2.3.1】worker 标签与集群拓扑
-
-```bash
-# 标签键与可选值 / 某 worker 当前标签（v2.3.1 起 WorkerPublic 带 labels）
-python3 scripts/gpustack.py raw GET /v2/workers/label-options | jq -r '.[]|"\(.key)\t\(.values|join(","))"'
-python3 scripts/gpustack.py raw GET /v2/workers/8 | jq -r '.labels'
-python3 scripts/gpustack.py raw POST /v2/workers/labels \
-  --data '{"worker_ids":[8],"labels":{"topology.gpustack.ai/accelerator-domain":"nvlink-0"}}'
-
-# 集群拓扑：返回「词表」不是实例数据；unclassified_workers>0 说明拓扑调度用不上那些 worker
-python3 scripts/gpustack.py raw GET /v2/clusters/1/topology \
-  | jq -r '.vocabulary.known_keys[].key, .total_workers, .unclassified_workers'
-```
-
-默认标签只有 `os`/`arch`/`worker-name`。常见拓扑键：`topology.gpustack.ai/accelerator-domain`（NVLink/HCCS/UB 域，需手工填）、`nvidia.com/gpu.clique`（驱动写入）。
-
-### 4.13 API key 的三种维度（scope / 时效 / 模型白名单）
-
-```bash
-api-keys create --name ci-infer --scope inference --expires-in 86400   # 调用型，24h 过期
-api-keys create --name ops-mgmt  --scope management                    # 平台管理型（打 /v1 会 403）
-api-keys create --name root-key  --scope '*'                          # 全权限
-api-keys create --name custom-1  --scope inference --custom my-secret-123   # 自定义明文
-api-keys create --name app-a     --scope inference --allowed-model-names m1 m2  # 模型白名单（多选）
-```
-
-实测权限边界：`scope=inference` 打 `/v2/*` **403**、`scope=management` 打 `/v1/*` **403**、`scope=*` 全通；`expires_in=60` 60s 后 **401**；`custom=<明文>` 用自己的值（`is_custom=true`，`masked_value=Custom API Key`）；`allowed_model_names` 命中白名单 200、否则 **403 `Not allowed to access model <name>`**。
-
-注意：`allowed_model_names` **不过滤 `/v1/models` 列表**（仍列全部），只在调用时拦截——别用列表判断授权。
+- **部署前先查 `model-files list`**，`state=ready` 才可用。`models list` 只列模型定义，不列磁盘上有什么。
+- **改完参数必须 `models stop` + `models start`**。PUT 只改记录，运行中的实例仍跑旧 args（详见 playbook 4.3）。
+- **模型 ready ≠ 可推理**，`/v1` 必须先建 model route（playbook 4.7）。
 
 ## 5. 关键坑
 
-**完整 33 条**（复现命令 + 实测证据）在 `references/pitfalls.md`，本节只留最高频、排查成本最高的几条。
+按踩到频率排序。**完整 33 条 + 复现命令 + 实测证据**在 `references/pitfalls.md`。
 
-1. **`local_path` 必须是 worker 容器内可见的路径。** 默认 compose 只挂 `/var/lib/gpustack`，`/mnt/models` 在容器里不存在 → 模型永远卡 `scheduled`。宿主侧要给 worker 加 `- /mnt/models:/mnt/models:ro`。
-2. **worker 没挂 `/var/run/docker.sock` → 容器起不来。** 卡 `scheduled`，日志报 `No available deployer`。最高频的坑。
-3. **模型 ready ≠ 可推理：`/v1` 必须先建 model route。** 没路由时 `/v1/models` 是空、chat 报 `404 Model not found`（见 4.7）。
-4. **PUT 要带 source 定位字段，且改参不重建实例。** 只发 `{source,name,replicas}` 会 422；改参后**必须 stop+start**，否则实例仍跑旧 args（见 4.3）。
-5. **`--gpu-selector` 的旧写法会被静默丢弃。** 只认 `{gpu_ids?, gpus_per_replica?}`，传 `'{"nvidia.com/gpu":1}'` 返回 200 但不落库。
-6. **`*/dashboard` 四个接口是 302 跳 Grafana，不是 JSON。** 用 curl 加 `-i` 看响应头，别 `| jq`、别 `-L`。
-7. **【2.3.1】两种 404 必须分清。** `{"detail":"Not Found"}` = 路由没挂；`{"error":{"message":"Model not found"}}` = 路由存在、资源不存在。先查 `references/endpoints.md` §3 可运行性总表。
-8. **worker 重启后调度器不自动重试。** `pending` 会一直 pending，把 `replicas` 压 0 再拉起才触发重调度。
+1. **worker 没挂 `/var/run/docker.sock` → 容器起不来。** 模型卡 `scheduled`，日志 `No available deployer`。最高频。
+2. **`local_path` 必须是 worker 容器内可见的路径。** 默认 compose 只挂 `/var/lib/gpustack`，`/mnt/models` 不存在 → 永远卡 `scheduled`。
+3. **模型 ready ≠ 可推理：`/v1` 必须先建 model route。** 否则 `/v1/models` 空、chat 报 `404 Model not found`（playbook 4.7）。
+4. **PUT 要带 source 定位字段，且改参不重建实例。** 只发 `{source,name,replicas}` 会 422；改参后**必须 stop+start**（playbook 4.3）。
+5. **`--gpu-selector` 旧写法被静默丢弃。** 只认 `{gpu_ids?, gpus_per_replica?}`；传 `'{"nvidia.com/gpu":1}'` 返回 200 但不落库。
+6. **`categories` 自动推断经常错。** ASR/语种识别/说话人分离会被写成 `llm`，语音页就找不到它（见 `schemas.md` categories）。
+7. **`*/dashboard` 四个接口是 302 跳 Grafana，不是 JSON。** curl 加 `-i` 看响应头，别 `| jq`、别 `-L`。
+8. **【2.3.1】两种 404 必须分清。** `{"detail":"Not Found"}` = 路由没挂；`{"error":{"message":"Model not found"}}` = 路由在、资源不存在。
+9. **worker 重启后调度器不自动重试。** `pending` 会一直 pending，`replicas` 压 0 再拉起才触发重调度。
+10. **多模型同卡要算 `sum(util) ≤ 1.0`。** 调度器看 claim 之和，`nvidia-smi` 有空闲也没用（见 `vram-budget.md`）。
+11. **`/v2/models` 按 principal 过滤，admin key 也看不到别人的模型。** 列表为空不等于没有模型，优先用账号密码登录。
+12. **`instances logs --tail` 按日志块返回，不是行数。** 要精确行数用 `| tail -n N`。
 
 按主题查完整清单（`references/pitfalls.md`）：
 

@@ -266,3 +266,40 @@ v2.3.1 的 `components.schemas` 从 278 增至 451（+173）。新增里真正�
 ---
 
 **统计**：本文件覆盖 10 个核心 schema 摘要 + 7 组 v2.3.1 新增 schema + 17 个枚举 + 1 张实例状态机。
+
+## categories：UI 板块归属（自动推断，经常错）
+
+`categories` 同时存在于 **模型** 和 **路由** 上，**UI 读路由的那个**。它决定模型在界面上归到哪个板块
+（对话 / 语音 / 向量…），不影响 `/v1` 能不能调——所以模型在 `/v1/models` 里可见、但对话页找不到，
+通常就是这里错了。
+
+实测已知取值（`items.type=string`，自由字符串，**无强制枚举，写错不报错只是不显示**）：
+
+| 值 | 适用 |
+|---|---|
+| `llm` | 对话 / 文本生成 |
+| `speech_to_text` | ASR、语种识别、说话人分离、语音增强 |
+| `embedding` | 向量模型 |
+| `reranker` | 重排模型 |
+| `image` | 图像生成 |
+
+**默认值是模型创建时自动推断的，小模型经常推断成 `llm`** `[实测]`：mms-lid-256（语种识别）、
+elgekai-omniasr（ASR）、nemotron-3-diarization（说话人分离）、redimnet2-b6（声纹）、
+enhancer_stage2（语音增强）五个全被写成 `llm`，于是都挤在对话板块。同一个模型在另一套集群上
+也被推断成 `llm`，说明这是 gpustack 的稳定行为，不是偶发。
+
+```bash
+# 查
+python3 scripts/gpustack.py --json raw GET /v2/model-routes   | jq -r '.items[] | [.id,.name,(.categories//[]|join(","))] | @tsv'
+
+# 改：PUT 必须同时带 name + categories + **targets**
+python3 scripts/gpustack.py raw PUT /v2/model-routes/<id> \
+  --data '{"name":"<route>","categories":["speech_to_text"],"targets":[{"model_id":<id>,"weight":1}]}'
+```
+
+两个坑：
+
+1. **`targets` 必须带**。PUT 是整体替换语义，只发 `{name, categories}` 会把路由的 target 清空，
+   模型立刻从 `/v1` 掉线。
+2. **PUT 后 `ready_targets` 会短暂变 0**，约 10–30 秒回到 `1/N`。此时 target 的 `state` 已是 `active`、
+   直连端口也正常——别据此判定改坏了。

@@ -81,3 +81,51 @@ body = (filler * (target_chars // len(filler) + 1))[:target_chars]   # target_ch
 先用 `--dry-run` 看请求体 → `models update` PUT → `models stop` → `models start` → 看日志确认 KV 容量 → 打长请求验收。
 
 只做前三步很可能撞上 `ValueError`，白等一轮 5 分钟的权重加载和 torch.compile。
+
+## 多模型共存：先算「可声明总量」，再分摊 util
+
+`--gpu-memory-utilization` 是**按整卡总量预约**，不是按剩余量。同一张卡上 N 个模型时，
+gpustack 调度器看的是 `allocated`（各模型 claim 之和），一旦超过卡总量就判定「没显存」，
+即使 `nvidia-smi` 还显示有几 GiB 空闲。
+
+```
+sum(util_i) <= 1.0          # 红线：超过就是超订，新模型调度不进来
+claimed_i = util_i * 卡总显存
+```
+
+实测（L40 49.14 GiB，三模型共存）：
+
+| 模型 | util | claim |
+|---|---|---|
+| qwen3.8-27b-l40 | 0.68 | 33.42 GiB |
+| whisper-large-v3 | 0.12 | 5.90 GiB |
+| qwen3-asr-1.7b | 0.15 | 7.37 GiB |
+| **合计** | **0.95** | **46.68 GiB** |
+
+反例：qwen3-asr 最初用 0.35（沿用独占整卡时的配置），三者合计 1.15 → claim 56.51 GiB，
+超订 7.37 GiB。**从独占机器搬来的模型一定要重算 util**——那边没有邻居，浪费无所谓。
+
+## 坑：`max_model_len` 默认值会吃掉 KV（ValueError 的第二种成因）
+
+小模型不等于小上下文。qwen3-asr-1.7b 权重只有 3.9 GiB，但 `max_model_len` 默认 **65536**，
+vLLM 要求单请求至少 7.0 GiB KV，而 util 0.15 只留出 2.02 GiB：
+
+```
+ValueError: To serve at least one request with the model's max seq len (65536),
+(7.0 GiB KV cache is needed, which is larger than the available KV cache memory (2.02 GiB).
+Based on the available memory, the estimated maximum model length is 18880.
+```
+
+**日志最后一句 `estimated maximum model length is N` 就是答案**——要么抬 util，要么把
+`--max-model-len` 收到 N 以下。ASR / embedding 这类模型根本不需要 64K 上下文，
+直接收窄最划算（qwen3-asr 收到 16384 → 只需 1.75 GiB KV，util 0.15 绰绰有余）。
+
+反推公式（用日志实测值，别猜）：
+
+```
+单请求所需 KV  已知：max_len L1 需要 KV1（日志给）
+目标 max_len L2 -> 需 KV2 = KV1 * L2 / L1
+可达 KV         = util * 卡总量 - 权重实测占用
+```
+
+典型收窄幅度：ASR 16384、embedding/reranker 8192、小对话模型 32768。
