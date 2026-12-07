@@ -266,6 +266,18 @@ v2.3.1 新增：
 所以改参前必须先 `models get` 看清现有全部 flag，否则一次 PUT 会把没列出的参数全部抹掉。
 
 
+### 5.33b 共卡放不下：先调 util，别先改 claim
+
+两个模型挤一张卡时实例反复 `starting`→重启，最常见原因不是显存不够，是**claim 之和超了卡总量**：
+vLLM claim = `util × 卡总量`。实测 L4（23.99 GiB）上 turbo util 0.9（21.5）+ whisper util 0.3（7.2）= 28.7 GiB，起不来；
+把 turbo 降到 0.45（11.6）、whisper 用 0.4（9.6）合计 20.39 GiB，一次通过。`[实测]`
+
+顺序：
+
+1. 先 `--gpu-memory-utilization`（vLLM/SGLang），改完 stop+start，claim 自动跟随；
+2. 只有**后端没有显存参数**时才 `PUT /v2/model-instances/{id}` 改 `computed_resource_claim`：
+   Custom 自建镜像、以及 `--omni` 扩散类模型（**传 util 也不改善 claim**，gpustack 只按模型文件大小估）。
+
 ### 5.34 排障必须先 `log-options`：分清「准备日志」和「引擎日志」，并能取历史轮次
 
 看日志最容易犯的错：直接拉 `instances logs` 看到一大段就以为全了，实际上
@@ -424,4 +436,4 @@ CLI 的 `--categories` 可重复或逗号分隔；不传时**自动继承目标�
 **不要为了「保险」去配 custom runner 源**：`/v2/ota-sources/built-in-backend` 的 custom 源是 `source_type=url` 的**整体替代**，
 一旦设了就替代官方目录（`official.enabled=false`），而且那个 URL 必须长期可达——183 上临时 `python3 -m http.server` 这种做法会在重启后失效。清空用 `PUT {"custom": null}`。
 
-**统计**：本文件覆盖 36 条坑（§5.1–§5.36）。上线前最容易踩、排查成本最高的五条：§5.19（ModelRoute 决定 `/v1` 可见性）、§5.20（PUT 定位字段）、§5.27（两种 404 要分清）、§5.28（探端点要用真实 id）、§5.36（后端版本不认时的排查顺序）。
+**统计**：本文件覆盖 37 条坑（§5.1–§5.36，另含 §5.33b）。上线前最容易踩、排查成本最高的六条：§5.19（ModelRoute 决定 `/v1` 可见性）、§5.20（PUT 定位字段）、§5.27（两种 404 要分清）、§5.28（探端点要用真实 id）、§5.36（后端版本不认时的排查顺序）、§5.33b（共卡先调 util 再考虑 claim）。

@@ -4,7 +4,7 @@ description: "GPUStack v2.2.x / v2.3.x cluster operations and inference-service 
 license: MIT
 metadata:
   author: iding2959
-  version: "0.4.0"
+  version: "0.4.1"
   language: en
 ---
 
@@ -210,6 +210,7 @@ Topic index (see `../gpustack-manager/references/pitfalls.md`):
 |---|---|
 | Create / deploy | §5.3 cluster_id, §5.4 backend display name, §5.24 custom-backend images, §5.25 model-files unique key, §5.26 pinning a GPU |
 | New image of a built-in engine | **Add it as a VERSION of that built-in backend, not a new backend.** Put the image in the version's `image_name`; the model then only needs `backend` + `backend_version` (no runner catalog entry, no model-level `image_name`). Version names must end in `-custom`. Only non-built-in engines (bge, visual-embedding, pyannote, your own service) get a custom backend |
+| VRAM contention on a shared GPU | **Tune the backend's native parameter first** (`--gpu-memory-utilization`); the scheduler compares `sum(claim)`, and claim tracks `util × card total`. Hand-editing `computed_resource_claim` is only for backends with no such knob (custom images, `--omni` diffusion models) |
 | Start/stop / params | §5.1 semantics, §5.2 never echo the whole object, §5.20 PUT locator, §5.33 edits don't rebuild |
 | Data semantics | §5.5 workers have no tag, §5.6 `/v1` ≠ `/v2`, §5.8 pagination, §5.9 perPage=0, §5.10 sort_by whitelist, §5.11 no name filter, §5.17 where `state` lives, §5.18 three envelope shapes, §5.21 principal filtering, §5.22 dashboard all-zero |
 | Logs & metrics | §5.12 dashboard is 302, §5.13 usage needs dates, §5.14 logs are plain text, §5.30 logs/download is a ZIP |

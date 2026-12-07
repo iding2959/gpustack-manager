@@ -58,7 +58,11 @@ python3 scripts/gpustack.py --json models list | jq -r '.items[] | "\(.name)\t\(
 **`PUT /v2/models/{id}` 只改数据库记录，不重建运行中的实例** `[实测]`：改完 `models get` 立刻显示新值，
 但实例日志里的 `non-default args` 还是旧的，很容易误判「参数没生效」。`--backend-parameter ""` 表示显式清空。
 
-要「显存尽量小但保住 N tokens 单请求」时，vLLM 的 `ValueError` 会直接给出两个边界数字（单请求 KV 需求、固定开销），下界 = `(固定开销 + 单请求KV) / 卡总显存`。**多模型共存时先算 `sum(util) ≤ 1.0`**，否则调度器按 claim 之和判超订（`nvidia-smi` 有空闲也没用）；小模型还要注意 `max_model_len` 默认值（ASR 默认 65536 会吃掉 7 GiB KV）。
+要「显存尽量小但保住 N tokens 单请求」时，vLLM 的 `ValueError` 会直接给出两个边界数字（单请求 KV 需求、固定开销），下界 = `(固定开销 + 单请求KV) / 卡总显存`。
+
+**要给共卡腾地方，先调后端自己的显存参数**（vLLM/SGLang 的 `--gpu-memory-utilization`），claim 会自动跟着变；多模型同卡算 `sum(claim) ≤ 卡总显存`，否则调度器判超订（`nvidia-smi` 有空闲也没用）。
+注意两类**参数改不动 claim**、只能手改 `computed_resource_claim` 的情况：Custom 自建镜像、`--omni` 扩散模型。
+小模型还要注意 `max_model_len` 默认值（ASR 默认 65536 会吃掉 7 GiB KV）。
 **完整公式、对照表、长请求验收脚本见 `references/vram-budget.md`。**
 
 ## 4.4 实例日志排障

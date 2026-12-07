@@ -69,7 +69,7 @@
 | `resolved_path` | str\|null | 实际加载的模型路径 |
 | `backend` / `backend_version` / `api_detected_backend_version` | str | 后端与实际探测到的版本 |
 | `injected_backend_parameters` | array\|null | 系统自动注入的参数 |
-| `computed_resource_claim` | `ComputedResourceClaim` | `{ram, vram:{vendor: bytes}, offload_layers, total_layers, tensor_split, is_unified_memory}` |
+| `computed_resource_claim` | `ComputedResourceClaim` | `{ram, vram:{vendor: bytes}, offload_layers, total_layers, tensor_split, is_unified_memory}`；vLLM/SGLang 由 `util × 卡总量` 算出，Custom 与 `--omni` 模型按模型文件大小估（见 `vram-budget.md`） |
 | `gpu_type` `gpu_indexes` `gpu_addresses` | — | 占用的卡型号/序号/PCI 地址 |
 | `distributed_servers` | `DistributedServers` | 多机推理：`mode`（`delegated\|initialize_later\|run_first`）、`subordinate_workers` |
 | `restart_count` `last_restart_time` | — | 重启次数与时间 |

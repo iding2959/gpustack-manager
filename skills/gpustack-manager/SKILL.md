@@ -4,7 +4,7 @@ description: "GPUStack v2.2.x / v2.3.x 集群运维与推理服务管理指南�
 license: MIT
 metadata:
   author: iding2959
-  version: "0.4.0"
+  version: "0.4.1"
   language: zh
 ---
 
@@ -218,9 +218,9 @@ python3 scripts/gpustack.py models create --dry-run \
 7. **`*/dashboard` 四个接口是 302 跳 Grafana，不是 JSON。** curl 加 `-i` 看响应头，别 `| jq`、别 `-L`。
 8. **【2.3.1】两种 404 必须分清。** `{"detail":"Not Found"}` = 路由没挂；`{"error":{"message":"Model not found"}}` = 路由在、资源不存在。
 9. **worker 重启后调度器不自动重试。** `pending` 会一直 pending，`replicas` 压 0 再拉起才触发重调度。
-10. **多模型同卡要算 `sum(util) ≤ 1.0`。** 调度器看 claim 之和，`nvidia-smi` 有空闲也没用（见 `vram-budget.md`）。
+10. **显存先改写参数、改不了才碰 claim。** 调度器认 claim（≈ `util × 卡总量`），多模型同卡要算 `sum(claim) ≤ 卡总显存`，`nvidia-smi` 有空闲也没用；共卡第一反应是**调 `--gpu-memory-utilization`**（改完必须 stop+start），claim 会自己跟上（见 `vram-budget.md`）。
 12. **后端版本认不认，与 runner 目录无关**（实测：清掉 custom 目录、恢复官方目录后照样能起）。报 `does not support backend version` 先查版本名（`-custom` 后缀）、后端显示名、以及 `image_name` 与 `backend_version` 是否同时给了（§5.36）。
-11. **自定义后端（Custom）的显存 claim 是估的，虚高严重，必须手动核对。** 内置后端按 `util × 卡总量` 精确算，Custom 后端没有 util，gpustack 按**模型文件大小**估算且有 2 GiB 下限——实测 5 个音频模型声明 16.22 GiB 实际只用 4.39 GiB。用 `PUT /v2/model-instances/{id}` 改 `computed_resource_claim` 可下调（不重建、不中断），详见 `vram-budget.md` 的「自定义后端」一节。
+11. **手改 claim 只是兜底，不是默认手段。** 只有后端压根没有显存参数时（Custom 自建镜像按模型文件大小估、`--omni` 扩散模型**传 util 也不改 claim**）才用 `PUT /v2/model-instances/{id}` 改 `computed_resource_claim`（不重建、不中断）；实例 stop+start 后会变回估算值，需重改。实测 Custom 5 个音频模型声明 16.22 GiB 实际只用 4.39 GiB。
 12. **`/v2/models` 按 principal 过滤，admin key 也看不到别人的模型。** 列表为空不等于没有模型，优先用账号密码登录。
 13. **排障先 `log-options`，且要取 `previous` 轮。** vLLM 报错在 `kind=workload`(Engine) 容器，不在 preparation；`state_message` 为空不等于没错误（vLLM 崩溃不写它）；**真报错常在 `previous: true` 那一轮**。锚点别只用 `ValueError`——GPU 架构不支持报的是 `torch.AcceleratorError: no kernel image`。详见 `pitfalls.md` §5.34。
 

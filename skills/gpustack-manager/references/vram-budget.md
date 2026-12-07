@@ -130,18 +130,41 @@ Based on the available memory, the estimated maximum model length is 18880.
 
 典型收窄幅度：ASR 16384、embedding/reranker 8192、小对话模型 32768。
 
-## 自定义后端（Custom）：claim 是估的，必须手动核对
+## 显存的两种控制手段：**先改写参数，改不了才碰 claim**
 
-这一节单独讲，因为**自定义后端的显存声明最不准，也最容易被忽略**。
+调度器认的是实例的 `computed_resource_claim.vram`（下称 claim）。claim 有两个来源，
+**优先让后端自己算准，不要一上来就手改**：
 
-### 两类后端的 claim 算法完全不同
+| 手段 | 适用 | 代价 |
+|---|---|---|
+| **① 原生参数（首选）** | 后端自己支持显存配额：vLLM/SGLang 的 `--gpu-memory-utilization`、`--kv-cache-memory`；SGLang 的 `--mem-fraction-static` | 改 `backend_parameters` 后**必须 stop+start**（§5.33） |
+| **② 手改 claim（兜底）** | 后端没有显存参数（Custom 自建镜像、`--omni` 扩散类模型等），claim 只能按模型文件大小估 | 实例不重建即可生效，但 stop+start 后会**变回估算值**，要重改 |
+
+判断顺序：`models get <模型>` 看 `backend_parameters` 里有没有 util 类参数 →
+有就走 ①；没有 / 后端不认（见下方 `--omni` 例外）才走 ②。
+
+### 两类 claim 算法
 
 | 后端 | claim 怎么来 | 能调到多准 |
 |---|---|---|
 | **vLLM / SGLang** 等内置后端 | `vram_utilization × 卡总显存`，由 `--gpu-memory-utilization` 精确控制 | 精确 |
 | **Custom**（自建镜像 + `run_command`） | **gpustack 按模型文件大小估算**，且有 2 GiB 下限 | ❌ 没有 util 参数，只能事后改 claim |
+| **扩散 / omni 模型**（`--omni`，如 Z-Image） | **同样按模型文件大小估**，传了 `--gpu-memory-utilization` 也**不影响 claim**，只影响真实占用 | ❌ 只能事后改 claim |
 
-实测（186 L4，5 个 Custom 音频模型）：
+### 共卡时怎么算（`sum(claim) ≤ 卡总显存`）
+
+vLLM 后端 claim = `util × 卡总量`，**两张卡放三个模型时调度器看 claim 之和**，`nvidia-smi` 有空闲也没用。
+
+实测（L4 23.99 GiB，whisper-large-v3 与 whisper-turbo 共卡）：
+
+| 配置 | claim 合计 | 结果 |
+|---|---|---|
+| turbo util 0.9（21.5）+ whisper util 0.3（7.2） | **28.7 GiB** | ❌ 起不来：`starting` 后被反复重启 |
+| turbo util **0.45**（11.6）+ whisper util **0.4**（9.6） | **20.39 GiB** | ✅ 一次通过 |
+
+**共卡第一反应就是调 util，不要改 claim** —— 改 util 的 claim 会自己跟上，而且重启后不会再错。
+
+**为什么估不准**（186 L4，5 个 Custom 音频模型实测）：
 
 | 模型 | 模型文件 | claim | 倍数 | 实际占用 |
 |---|---|---|---|---|
@@ -157,13 +180,13 @@ Based on the available memory, the estimated maximum model length is 18880.
 
 对照 vLLM 侧：L40 上 qwen3.8 `util 0.68 × 47.99 = 32.63 GiB`，与 claim 完全一致，无需额外干预。
 
-### 后果：调度器按 claim 拒绝，`nvidia-smi` 有空也不算
+### 为什么必须管它：调度器按 claim 拒绝，`nvidia-smi` 有空也不算
 
 超订后新模型会被判定「无可用显存」，即使 `nvidia-smi` 显示还空着几 GiB。
 典型案例：L4 声明 16.22/23.99 GiB（只剩 7.77），而 hy-mt2 权重需 7.57 GiB，装不进去；
 但真实占用只有 4.87 GiB，物理上完全够。
 
-### 修改方法（实测有效，实例不中断）
+### ② 手改 claim 的方法（仅在没参数可调时用）
 
 `computed_resource_claim` 是**实例级可写字段**：
 
