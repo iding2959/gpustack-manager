@@ -222,7 +222,7 @@ python3 scripts/gpustack.py model-files delete <id> --yes
 ### A. 给内置后端加版本（最常见）
 
 ```bash
-# 0) 先看这个后端已有哪些版本、哪些其实不在 runner 目录里（会在调度阶段被过滤）
+# 0) 先看这个后端已有哪些版本（版本名、镜像、入口、执行命令）
 python3 scripts/gpustack.py backends versions vLLM
 
 # 1) 加版本：版本名必须以 -custom 结尾（服务端硬校验）
@@ -232,7 +232,7 @@ python3 scripts/gpustack.py backends add-version vLLM qwen4-custom \
   --run-command "{{model_path}} --host {{worker_ip}} --port {{port}} --served-model-name {{model_name}}" \
   --dry-run        # 先看请求体，再去掉 --dry-run
 
-# 2) 补 runner 目录（关键，见下），然后部署：image_name 必须为空
+# 2) 部署：image_name 必须为空（与 backend_version 互斥）
 python3 scripts/gpustack.py models create --name <模型名> --source local_path --local-path /mnt/models/<dir> \
   --backend vLLM --backend-version qwen4-custom \
   --gpu-selector '{"gpu_ids":["<worker>:cuda:<idx>"]}' --replicas 1
@@ -243,7 +243,7 @@ python3 scripts/gpustack.py models stop <模型名> && python3 scripts/gpustack.
 
 - **版本名 `-custom` 后缀**：内置后端同样规则，`qwen4` 会被 400 拒绝。
 - **执行命令模板**：只有非内置版本（`built_in_frameworks is None` 且 `run_command` 非空）才会用它拼命令行，模板变量见 `schemas.md`。
-- **runner 目录**：worker 按 `service × service_version` 去目录里查，查不到直接过滤 worker（`does not support backend version`）。`backends add-version` 会打印需要合并的那一条；目录源只接受 **`source_type=url`**，所以把合并后的 JSON 放到 HTTP 地址上再 `POST /v2/ota-sources/built-in-backend/reload`。详见 `pitfalls.md` §5.36。
+- **镜像名就写在这里**：部署时模型只给 `backend` + `backend_version`，镜像完全由版本配置决定。**不需要动 runner 目录**（早期版本这里写错过，见 `pitfalls.md` §5.36）——目录只有在你确实想换掉内置 runner 时才碰。
 
 ### B. 自定义后端（非内置引擎）
 

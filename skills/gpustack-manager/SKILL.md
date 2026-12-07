@@ -115,8 +115,8 @@ SKILL.md 只放「让 Agent 会正确操作」的最小集；细节一律去 ref
 | `benchmarks list/get/logs/create/state/delete` | 压测；**create 会真打流量**，需实例名 + `--dataset-name` |
 | `backends list` | 推理后端与 `default_version`（版本随实例变化，别硬编码） |
 | `routes list/get/create/delete` | 模型路由；**`/v1` 推理的前置条件**。create 带 `--categories`（漏了 UI 里找不到），delete 需 `--yes`（playbook 4.7） |
-| `backends versions <后端>` | 某后端的全部版本，并标出**哪些不在 runner 目录里**（那行会被调度过滤，见 §5.36） |
-| `backends add-version <后端> <版本> --image-name ...` | 给**已有后端**加版本（版本名必须 `-custom` 结尾）；打印需要合并进 runner 目录的那一条 |
+| `backends versions <后端>` | 某后端的全部版本与各自镜像/入口/执行命令（部署前确认版本名） |
+| `backends add-version <后端> <版本> --image-name ...` | 给**已有后端**加版本（版本名必须 `-custom` 结尾），镜像写进该版本 |
 | `model-files list/get/create/delete` | **已登记的模型文件**（部署前先查它，别去翻磁盘）；`state=ready` 才可用，`error` 看 `state_message`，删除需 `--yes` |
 
 ### 3.2 模型生命周期
@@ -203,7 +203,7 @@ python3 scripts/gpustack.py models create --dry-run \
 - **改完参数必须 `models stop` + `models start`**。PUT 只改记录，运行中的实例仍跑旧 args（详见 playbook 4.3）。
 - **模型 ready ≠ 可推理**，`/v1` 必须先建 model route（playbook 4.7）。
 - **新镜像加在内置后端的「版本」里，不是新建后端**。只有非内置引擎（bge / visual-embedding / pyannote / 自研服务）才建自定义后端（playbook 4.10）。
-- **加了版本还要补 runner 目录**，否则实例卡 `pending`、`state_message` 说 `does not support backend version`——用 `backends versions <后端>` 一眼看出（§5.36）。
+- **不需要动 runner 目录**：后端版本里有 `image_name` 就够了，模型只给 `backend` + `backend_version`。若报 `does not support backend version`，按 §5.36 的顺序查版本名/后端名/是否同时给了 `image_name`。
 
 ## 5. 关键坑
 
@@ -219,7 +219,7 @@ python3 scripts/gpustack.py models create --dry-run \
 8. **【2.3.1】两种 404 必须分清。** `{"detail":"Not Found"}` = 路由没挂；`{"error":{"message":"Model not found"}}` = 路由在、资源不存在。
 9. **worker 重启后调度器不自动重试。** `pending` 会一直 pending，`replicas` 压 0 再拉起才触发重调度。
 10. **多模型同卡要算 `sum(util) ≤ 1.0`。** 调度器看 claim 之和，`nvidia-smi` 有空闲也没用（见 `vram-budget.md`）。
-12. **加了后端版本但版本不认 → 查 runner 目录，不是查 vLLM。** `backends versions <后端>` 标「否」就是目录缺条目；目录源只接受 `source_type=url`，且会整体替代官方目录（§5.36）。
+12. **后端版本认不认，与 runner 目录无关**（实测：清掉 custom 目录、恢复官方目录后照样能起）。报 `does not support backend version` 先查版本名（`-custom` 后缀）、后端显示名、以及 `image_name` 与 `backend_version` 是否同时给了（§5.36）。
 11. **自定义后端（Custom）的显存 claim 是估的，虚高严重，必须手动核对。** 内置后端按 `util × 卡总量` 精确算，Custom 后端没有 util，gpustack 按**模型文件大小**估算且有 2 GiB 下限——实测 5 个音频模型声明 16.22 GiB 实际只用 4.39 GiB。用 `PUT /v2/model-instances/{id}` 改 `computed_resource_claim` 可下调（不重建、不中断），详见 `vram-budget.md` 的「自定义后端」一节。
 12. **`/v2/models` 按 principal 过滤，admin key 也看不到别人的模型。** 列表为空不等于没有模型，优先用账号密码登录。
 13. **排障先 `log-options`，且要取 `previous` 轮。** vLLM 报错在 `kind=workload`(Engine) 容器，不在 preparation；`state_message` 为空不等于没错误（vLLM 崩溃不写它）；**真报错常在 `previous: true` 那一轮**。锚点别只用 `ValueError`——GPU 架构不支持报的是 `torch.AcceleratorError: no kernel image`。详见 `pitfalls.md` §5.34。

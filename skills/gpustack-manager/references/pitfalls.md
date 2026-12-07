@@ -251,35 +251,6 @@ v2.3.1 新增：
 
 **但不要一有新镜像就建后端**：vLLM/SGLang 这类内置引擎的新镜像要加成**版本**（`backends add-version`），自定义后端只留给非内置引擎。判据与流程见 `playbooks.md` §4.10。
 
-### 5.36 【2.3.1】加了「后端版本」却起不来：多半是 runner 目录没这个版本
-
-现象：`models start` 后实例一直 `pending`，`state_message` 为
-
-```
-No suitable workers.
-- Matched 1 worker by gpu selector.
-- Worker <name> filtered out: Worker <name> does not support backend version <ver> or the backend version not exists.
-```
-
-根因：调度器的 `backend_framework_filter` 会用 `merged_service_runners(service=<backend>, service_version=<版本名>)` 去 runner 目录查，
-查不到就把 worker 全过滤掉。**版本名存在于后端配置（`version_configs`）≠ 存在目录里**，两套数据。`[实测]`
-
-三个来源，按可信度排：
-
-| 数据 | 用途 | 注意 |
-|---|---|---|
-| `GET /v2/runner-override-entries?perPage=500` | **当前生效的完整目录**（405+ 条） | 判"版本在不在"就看它 |
-| `GET /v2/ota-sources/built-in-backend` | 源配置 + 缓存内容 | `custom.content` 是**异步刷新的缓存**，会落后于 override-entries，别拿它做判据 |
-| `POST /v2/ota-sources/built-in-backend/reload` | 从自定义 URL 重新拉 | 有延迟，拉完立刻查 override-entries 可能还是旧值 |
-
-维护目录的三条硬约束 `[实测]`：
-
-1. `custom.source_type` **只接受 `url`**：传 `file` → `400 source_type must be 'url'`；直接传 `content` → `422`。所以版本补进去要把 JSON 放到一个 HTTP 地址。
-2. 一旦设了 custom 源，`official.enabled` 变 `false` —— **custom 会整体替代官方目录**，不是叠加。合并时必须把原来的条目一起写进去（`backends add-version` 打印的就是"合并后的那一条"）。
-3. 条目按 `service × service_version` 匹配，**跨框架**：`service="vllm", service_version="qwen4", backend="cuda"` 与 `backend="rocm"` 的镜像都能被接受。版本名对不上（`qwen4` vs `qwen4-custom`）同样过滤——加版本时后端版本名是带 `-custom` 后缀的，目录条目通常写上游版本号，`backends versions <后端>` 会把这个差异标出来。
-
-排查一句话：**`backends versions <后端名>` 里只要有一行是「否（调度会被过滤）」，就别往下查 vLLM 了，先去补目录。**
-
 ### 5.33 `PUT /v2/models/{id}` 改参数不重建实例（改完必须 stop+start）
 
 改后端参数（`backend_parameters` / `env` / `image_name` / `gpu_selector`）后：
@@ -428,4 +399,29 @@ routes get <route>   # 逐条看
 CLI 的 `--categories` 可重复或逗号分隔；不传时**自动继承目标模型的 categories**，
 但模型侧的自动推断本身常是错的（见 `schemas.md` 的 categories 一节），所以关键模型建议显式写。
 
-**统计**：本文件覆盖 36 条坑（§5.1–§5.36）。上线前最容易踩、排查成本最高的五条：§5.19（ModelRoute 决定 `/v1` 可见性）、§5.20（PUT 定位字段）、§5.27（两种 404 要分清）、§5.28（探端点要用真实 id）、§5.36（自定义后端版本必须先补 runner 目录）。
+### 5.36 【2.3.1】给内置后端加版本：**不需要动 runner 目录**（2026-12-07 实测订正）
+
+早期结论写过「版本名必须能在 runner 目录里查到，否则 `pending` + `does not support backend version`」。
+**那次是我自己的操作把目录搞乱了**，不是产品约束。正确事实：
+
+| 配置 | 调度是否接受 | 说明 |
+|---|---|---|
+| `backend=vLLM` + `backend_version=<任意版本名>`（后端里配了 `version_configs`） | ✅ | 只要后端配置里有这个版本就放行，与 runner 目录无关 `[实测]` |
+| `backend=vLLM` + `backend_version` 是一个**后端里不存在**的版本 | ❌ `pending` | 这才是那句报错的真实触发条件 |
+| 模型级 `image_name`（`backend_version` 为空） | ✅ | `backend_framework_filter` 直接放行（`if backend == CUSTOM or model.image_name: return workers`） |
+
+**实测（2026-12-07）**：把 runner 目录的 custom 源整个清掉、恢复成官方目录（目录里没有 `qwen4`），
+模型仍带 `backend=vLLM / backend_version=qwen4-custom` → `models start` 后 **22 秒内 `starting`**、约 4.5 分钟 healthy，
+镜像 `63a160daa7b2` 正确，`/v1` 冒烟 200。`[实测]`
+
+真正要注意的是那条 `does not support backend version` 的排查顺序：
+
+1. `GET /v2/inference-backends` 里这个后端的 `version_configs` 是否真有这个**版本名**（注意 `-custom` 后缀，`qwen4` ≠ `qwen4-custom`）；
+2. 模型上 `backend` 是否就是这个后端显示名（大小写、内置名 vs `*-custom`）；
+3. 模型上**同时**给了 `image_name` 和 `backend_version` → 400（两者互斥）；
+4. 以上都对还报这个，才去看 `GET /v2/runner-override-entries`。
+
+**不要为了「保险」去配 custom runner 源**：`/v2/ota-sources/built-in-backend` 的 custom 源是 `source_type=url` 的**整体替代**，
+一旦设了就替代官方目录（`official.enabled=false`），而且那个 URL 必须长期可达——183 上临时 `python3 -m http.server` 这种做法会在重启后失效。清空用 `PUT {"custom": null}`。
+
+**统计**：本文件覆盖 36 条坑（§5.1–§5.36）。上线前最容易踩、排查成本最高的五条：§5.19（ModelRoute 决定 `/v1` 可见性）、§5.20（PUT 定位字段）、§5.27（两种 404 要分清）、§5.28（探端点要用真实 id）、§5.36（后端版本不认时的排查顺序）。

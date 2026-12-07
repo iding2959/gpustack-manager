@@ -267,7 +267,7 @@ v2.3.1 的 `components.schemas` 从 278 增至 451（+173）。新增里真正�
 
 模板变量：`{{model_path}}` `{{worker_ip}}` `{{port}}` `{{model_name}}` `{{gpu_count}}` `{{gpu_ids}}` `{{env.XXX}}`。
 
-**版本名 ≠ 镜像名 ≠ 目录条目**：后端里叫 `qwen4-custom`，runner 目录里通常登记成上游版本号 `qwen4`，调度时按 `service × service_version` 匹配——对不上就把 worker 过滤掉（`pitfalls.md` §5.36）。
+**版本就是镜像的唯一来源**：调度只要 `backend` + `backend_version` 能在 `version_configs` 里命中就放行，镜像取自该版本的 `image_name`；runner 目录只在没有 `image_name` 的内置版本上起作用，自定义版本不需要登记（见 `pitfalls.md` §5.36）。
 
 ### 3.10.7 未启用的新能力（只备查，端点默认 404）
 

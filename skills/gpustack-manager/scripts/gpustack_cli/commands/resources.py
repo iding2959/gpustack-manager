@@ -228,23 +228,6 @@ def cmd_backends_list(cfg: Config, args: argparse.Namespace) -> int:
 BUILTIN_BACKENDS = ("vLLM", "SGLang", "MindIE", "VoxBox")
 
 
-def _version_lists(cfg: Config, path: str) -> tuple:
-    """拉当前 OTA 源里内置 runner 目录与 override 条目。
-
-    worker 是按「backend(框架) × service × service_version」去目录里查版本的，
-    查不到就把 worker 过滤掉（No suitable workers）。所以加版本必须同步目录。
-    """
-    registry = get_json(cfg, path)
-    content = ((registry or {}).get("custom") or {}).get("content")
-    entries: Optional[List[Dict[str, Any]]] = None
-    if content:
-        try:
-            entries = json.loads(content)
-        except ValueError:
-            entries = None
-    return registry or {}, entries
-
-
 def cmd_backends_versions(cfg: Config, args: argparse.Namespace) -> int:
     target = args.backend
     backends = get_json(cfg, "/v2/inference-backends") or {}
@@ -254,22 +237,9 @@ def cmd_backends_versions(cfg: Config, args: argparse.Namespace) -> int:
         raise UsageError(f"找不到后端 {target!r}；先 backends list")
     configs = backend.get("version_configs") or {}
 
-    # 目录条目的真身在 /v2/runner-override-entries（OTA 那边是异步刷新的缓存，会落后）
-    registry, entries = _version_lists(cfg, "/v2/ota-sources/built-in-backend")
-    payload, catalog = fetch_list(cfg, "/v2/runner-override-entries", params={"perPage": 500})
-    entries = catalog or entries
-    resolvable = set()
-    for entry in entries or []:
-        # 版本名匹配是跨框架的：vllm/qwen4 配 cuda 或 rocm 镜像都能被接受
-        service = (entry.get("service") or "").lower()
-        if service == target.lower() or service == target.lower().replace("-custom", ""):
-            resolvable.add(entry.get("service_version"))
-
     rows = []
     for name, conf in sorted(configs.items()):
         conf = conf or {}
-        # 目录里登记的是上游版本号（qwen4），后端版本名是带后缀的（qwen4-custom）
-        in_catalog = "是" if (name in resolvable or name[: -len("-custom")] in resolvable) else "**否（调度会被过滤）**"
         rows.append(
             [
                 name,
@@ -277,25 +247,24 @@ def cmd_backends_versions(cfg: Config, args: argparse.Namespace) -> int:
                 conf.get("entrypoint") or "-",
                 "有" if conf.get("run_command") else "无",
                 conf.get("custom_framework") or "-",
-                in_catalog,
             ]
         )
     if args.json:
-        dump_json({"backend": target, "versions": configs, "catalog_entries": len(entries or [])})
+        dump_json({"backend": target, "versions": configs})
         return EXIT_OK
-    print_table(["版本", "镜像", "entrypoint", "run_command", "框架", "在 runner 目录"], rows)
+    print_table(["版本", "镜像", "entrypoint", "run_command", "框架"], rows)
     print(
-        f"\n共 {len(rows)} 个版本。runner 目录条目 {len(entries or [])} 条"
-        f"（来源 {(registry.get('custom') or {}).get('url') or '官方'}）。"
+        f"\n共 {len(rows)} 个版本。部署时模型只给 backend + backend_version，镜像取自这里的 image_name"
+        "（不需要 runner 目录，见 pitfalls.md §5.36）。"
     )
     return EXIT_OK
 
 
 def cmd_backends_add_version(cfg: Config, args: argparse.Namespace) -> int:
-    """给已有后端加版本，并按需把版本补进 runner 目录。
+    """给已有后端加一个版本（镜像 / 入口 / 执行命令都写进这个版本）。
 
-    版本名以 -custom 结尾才被服务端接受（内置后端同样规则）；内置后端的自定义版本
-    必须同时存在于 runner 目录，否则调度器直接过滤 worker。
+    版本名以 -custom 结尾才被服务端接受（内置后端同样规则）。部署时模型只需
+    backend + backend_version，镜像即取自该版本的 image_name。
     """
     backend_name = args.backend
     version = args.version
@@ -337,49 +306,8 @@ def cmd_backends_add_version(cfg: Config, args: argparse.Namespace) -> int:
         return EXIT_OK
     require_ok(_request(cfg, "PUT", f"/v2/inference-backends/{backend.get('id')}", data=body))
     print(f"已给后端 {backend_name} 添加版本 {version} → {args.image_name}")
-
-    if not args.skip_catalog:
-        _ensure_catalog_entry(cfg, backend_name, version, args.image_name, args.framework or "cuda")
     print(f"\n下一步：model 用 backend={backend_name} backend_version={version} 部署/重启（image_name 必须为空）")
     return EXIT_OK
-
-
-def _ensure_catalog_entry(cfg: Config, backend_name: str, version: str, image_name: str, framework: str) -> None:
-    """把版本补进 runner 目录的 custom 源（official 会因此被整体替代）。"""
-    registry, entries = _version_lists(cfg, "/v2/ota-sources/built-in-backend")
-    entries = entries or []
-    service = "vllm" if backend_name in ("vLLM",) else backend_name.lower()
-    wanted = {
-        "backend": framework,
-        "backend_version": "13.2",
-        "original_backend_version": "13.2.1",
-        "backend_variant": "",
-        "service": service,
-        "service_version": version,
-        "platform": "linux/amd64",
-        "docker_image": image_name,
-        "deprecated": False,
-        "dependencies": None,
-    }
-    merged = [e for e in entries if not (e.get("service") == service and e.get("service_version") == version)]
-    merged.append(wanted)
-    source = (registry.get("custom") or {}).get("url")
-    if not source:
-        print(
-            "！runner 目录还没有 custom 源，无法自动补版本。\n"
-            "  GPUStack 只接受 source_type=url：把合并后的 JSON 放到一个 HTTP 地址，然后\n"
-            "  PUT /v2/ota-sources/built-in-backend "
-            '{"remote_enabled":true,"official":{"auto_update_hours":12},'
-            '"custom":{"source_type":"url","url":"<地址>","auto_update_hours":0}}，再 POST .../reload'
-        )
-        return
-    # custom 源只能给 URL，改不了内容；缺口要人工合并进那个 URL 背后的文件
-    print(
-        f"！runner 目录（{source}）里还没有 {version}，调度器会把 worker 过滤成 "
-        '"does not support backend version"。\n'
-        f"  该源只接受 URL，无法由 CLI 改写内容：把下面这条合并进 JSON（共 {len(merged)} 条）后 PUT 回同一地址：\n"
-        + json.dumps(wanted, ensure_ascii=False)
-    )
 
 
 def register_health(subparsers: Any, common: argparse.ArgumentParser) -> None:
@@ -435,6 +363,5 @@ def register(subparsers: Any, common: argparse.ArgumentParser) -> None:
     p.add_argument("--entrypoint", help="覆盖镜像入口命令，默认 vllm serve")
     p.add_argument("--run-command", help="执行命令模板，默认 {{model_path}} --host {{worker_ip}} --port {{port}} --served-model-name {{model_name}}")
     p.add_argument("--framework", help="框架，默认 cuda（rocm/cann 等）")
-    p.add_argument("--skip-catalog", action="store_true", help="不去补 runner 目录（仅当目录里已经有该版本时用）")
     p.add_argument("--dry-run", action="store_true", help="只打印请求体")
     p.set_defaults(func=cmd_backends_add_version)
