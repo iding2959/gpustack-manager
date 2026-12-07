@@ -249,6 +249,37 @@ v2.3.1 新增：
 
 同时 `backend_name` 已是自由字符串：实测实例上有 `bge-custom`、`visual-embedding-custom`、`pyannote-diarization:1.0.1-custom` 等自定义后端，`--backend` 直接传这些名字即可，不要再假设"只有 vLLM/SGLang/MindIE/VoxBox 四个"。`[实测]`
 
+**但不要一有新镜像就建后端**：vLLM/SGLang 这类内置引擎的新镜像要加成**版本**（`backends add-version`），自定义后端只留给非内置引擎。判据与流程见 `playbooks.md` §4.10。
+
+### 5.36 【2.3.1】加了「后端版本」却起不来：多半是 runner 目录没这个版本
+
+现象：`models start` 后实例一直 `pending`，`state_message` 为
+
+```
+No suitable workers.
+- Matched 1 worker by gpu selector.
+- Worker <name> filtered out: Worker <name> does not support backend version <ver> or the backend version not exists.
+```
+
+根因：调度器的 `backend_framework_filter` 会用 `merged_service_runners(service=<backend>, service_version=<版本名>)` 去 runner 目录查，
+查不到就把 worker 全过滤掉。**版本名存在于后端配置（`version_configs`）≠ 存在目录里**，两套数据。`[实测]`
+
+三个来源，按可信度排：
+
+| 数据 | 用途 | 注意 |
+|---|---|---|
+| `GET /v2/runner-override-entries?perPage=500` | **当前生效的完整目录**（405+ 条） | 判"版本在不在"就看它 |
+| `GET /v2/ota-sources/built-in-backend` | 源配置 + 缓存内容 | `custom.content` 是**异步刷新的缓存**，会落后于 override-entries，别拿它做判据 |
+| `POST /v2/ota-sources/built-in-backend/reload` | 从自定义 URL 重新拉 | 有延迟，拉完立刻查 override-entries 可能还是旧值 |
+
+维护目录的三条硬约束 `[实测]`：
+
+1. `custom.source_type` **只接受 `url`**：传 `file` → `400 source_type must be 'url'`；直接传 `content` → `422`。所以版本补进去要把 JSON 放到一个 HTTP 地址。
+2. 一旦设了 custom 源，`official.enabled` 变 `false` —— **custom 会整体替代官方目录**，不是叠加。合并时必须把原来的条目一起写进去（`backends add-version` 打印的就是"合并后的那一条"）。
+3. 条目按 `service × service_version` 匹配，**跨框架**：`service="vllm", service_version="qwen4", backend="cuda"` 与 `backend="rocm"` 的镜像都能被接受。版本名对不上（`qwen4` vs `qwen4-custom`）同样过滤——加版本时后端版本名是带 `-custom` 后缀的，目录条目通常写上游版本号，`backends versions <后端>` 会把这个差异标出来。
+
+排查一句话：**`backends versions <后端名>` 里只要有一行是「否（调度会被过滤）」，就别往下查 vLLM 了，先去补目录。**
+
 ### 5.33 `PUT /v2/models/{id}` 改参数不重建实例（改完必须 stop+start）
 
 改后端参数（`backend_parameters` / `env` / `image_name` / `gpu_selector`）后：
@@ -397,4 +428,4 @@ routes get <route>   # 逐条看
 CLI 的 `--categories` 可重复或逗号分隔；不传时**自动继承目标模型的 categories**，
 但模型侧的自动推断本身常是错的（见 `schemas.md` 的 categories 一节），所以关键模型建议显式写。
 
-**统计**：本文件覆盖 35 条坑（§5.1–§5.35）。上线前最容易踩、排查成本最高的四条：§5.19（ModelRoute 决定 `/v1` 可见性）、§5.20（PUT 定位字段）、§5.27（两种 404 要分清）、§5.28（探端点要用真实 id）。
+**统计**：本文件覆盖 36 条坑（§5.1–§5.36）。上线前最容易踩、排查成本最高的五条：§5.19（ModelRoute 决定 `/v1` 可见性）、§5.20（PUT 定位字段）、§5.27（两种 404 要分清）、§5.28（探端点要用真实 id）、§5.36（自定义后端版本必须先补 runner 目录）。

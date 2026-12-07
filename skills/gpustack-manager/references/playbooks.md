@@ -208,9 +208,46 @@ python3 scripts/gpustack.py model-files delete <id> --yes
 
 **`worker_id` 别忽略**：按 `(local_path, worker_id)` 去重，一条 ready 只代表**那一台**可见；换 worker 部署同路径仍会卡 `scheduled`。
 
-## 4.10 自定义后端（自建镜像）
+## 4.10 跑一个非内置镜像：先加「版本」，不要先建后端
 
-GPUStack 允许把自建镜像注册成后端（`backend_name` 是自定义名，如 `xxx-custom`）。管理面只关心三件事：**版本→镜像映射、镜像在不在目标 worker 上、跑起来落在哪张卡**。
+**判据只有一条：引擎是不是内置的那四个？**
+
+| 情况 | 做法 |
+|---|---|
+| vLLM / SGLang / MindIE / VoxBox **的新镜像、新版本** | 在**对应内置后端**里加一个**版本**（本节 A） |
+| 社区/第三方自成体系的引擎（bge、visual-embedding、pyannote-diarization、自研服务） | 才**新建自定义后端**（本节 B） |
+
+反过来做的两个典型后果：新版模型挂在自定义后端上，走不到内置后端的参数拼装（`--tensor-parallel-size`、speculative、kv 参数都得自己写全）；UI 上还会多出一张和内置后端长得一样的卡片，容易和真正的自定义引擎混淆。
+
+### A. 给内置后端加版本（最常见）
+
+```bash
+# 0) 先看这个后端已有哪些版本、哪些其实不在 runner 目录里（会在调度阶段被过滤）
+python3 scripts/gpustack.py backends versions vLLM
+
+# 1) 加版本：版本名必须以 -custom 结尾（服务端硬校验）
+python3 scripts/gpustack.py backends add-version vLLM qwen4-custom \
+  --image-name docker.1ms.run/vllm/vllm-openai:qwen4 \
+  --entrypoint "vllm serve" \
+  --run-command "{{model_path}} --host {{worker_ip}} --port {{port}} --served-model-name {{model_name}}" \
+  --dry-run        # 先看请求体，再去掉 --dry-run
+
+# 2) 补 runner 目录（关键，见下），然后部署：image_name 必须为空
+python3 scripts/gpustack.py models create --name <模型名> --source local_path --local-path /mnt/models/<dir> \
+  --backend vLLM --backend-version qwen4-custom \
+  --gpu-selector '{"gpu_ids":["<worker>:cuda:<idx>"]}' --replicas 1
+python3 scripts/gpustack.py models stop <模型名> && python3 scripts/gpustack.py models start <模型名> -r 1
+```
+
+三个必守点：
+
+- **版本名 `-custom` 后缀**：内置后端同样规则，`qwen4` 会被 400 拒绝。
+- **执行命令模板**：只有非内置版本（`built_in_frameworks is None` 且 `run_command` 非空）才会用它拼命令行，模板变量见 `schemas.md`。
+- **runner 目录**：worker 按 `service × service_version` 去目录里查，查不到直接过滤 worker（`does not support backend version`）。`backends add-version` 会打印需要合并的那一条；目录源只接受 **`source_type=url`**，所以把合并后的 JSON 放到 HTTP 地址上再 `POST /v2/ota-sources/built-in-backend/reload`。详见 `pitfalls.md` §5.36。
+
+### B. 自定义后端（非内置引擎）
+
+GPUStack 允许把自建镜像注册成后端（`backend_name` 是自定义名，**同样必须 `-custom` 结尾**）。管理面只关心三件事：**版本→镜像映射、镜像在不在目标 worker 上、跑起来落在哪张卡**。
 
 ```bash
 # 1) 有哪些自定义后端、每个版本对应哪个镜像
@@ -232,6 +269,10 @@ python3 scripts/gpustack.py --json instances list --model <model> \
 ```
 
 三条管理事实：镜像名只来自后端配置（`version_configs[version].image_name`）；worker 本地没有会尝试拉取，拉不到则 `error` 并反复重试；服务由后端自己的 `run_command` 启动（端口经 `{{port}}` 注入），起来后同样要建 route。**判定能不能部署** = 版本映射 + 目标 worker 的 `docker images`，对得上就能起。
+
+新建后端用 `POST /v2/inference-backends`，`version_configs` 里每项是 `{image_name, run_command, entrypoint, custom_framework, env}`；`custom_framework` 要与 worker 的加速器一致（cuda / rocm / cann / dtk…），否则同样会被过滤。
+
+> 模型级 `image_name`（不经版本）也能跑，但它与 `backend_version` **互斥**（`400 Cannot set both a custom image and a backend version`），且拿不到内置后端的参数拼装。只适合临时验证。
 
 模型文件唯一键 `(local_path, worker_id)`：重复登记 **409**，路径不存在 → `state=error`。收尾顺序：**先删 route（对外断流）再删 model**，否则调用方会先 404。
 

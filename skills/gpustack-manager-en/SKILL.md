@@ -4,7 +4,7 @@ description: "GPUStack v2.2.x / v2.3.x cluster operations and inference-service 
 license: MIT
 metadata:
   author: iding2959
-  version: "0.3.0"
+  version: "0.4.0"
   language: en
 ---
 
@@ -92,7 +92,9 @@ Auth header is always `Authorization: Bearer <key>`; missing or wrong key yields
 | `usage summary [--start-date D] [--end-date D]` | Usage totals; defaults to the last 30 days | see 4.7 |
 | `api-keys list` | Keys as `masked_value` only | `api-keys list` |
 | `benchmarks list` | Stored benchmarks | `benchmarks list` |
-| `backends list` | Backends with `backend_name` / `default_version` | `backends list` |
+| `backends list` | Backends with `backend_name` / `default_version` / version names | `backends list` |
+| `backends versions <backend>` | Every version of one backend, flagging any **missing from the runner catalog** (those get the worker filtered) | `backends versions vLLM` |
+| `backends add-version <backend> <version> --image-name IMG` | Add a version to an existing backend (version name must end in `-custom`) | see 4.10 |
 | `routes list` / `routes get <name\|id>` | Model routes; prerequisite for `/v1` inference (see 4.6) | `routes list` |
 | `routes create --name N --model <name\|id> [--categories C] [--weight W] [--dry-run]` | Expose a model on `/v1`; **`--categories` drives UI placement — omit it and the model appears in no section** | see 4.6 |
 | `routes delete <name\|id> --yes` | Remove a route (model vanishes from `/v1` immediately) | `routes delete qwen3-8b --yes` |
@@ -207,6 +209,7 @@ Topic index (see `../gpustack-manager/references/pitfalls.md`):
 | Topic | Sections |
 |---|---|
 | Create / deploy | §5.3 cluster_id, §5.4 backend display name, §5.24 custom-backend images, §5.25 model-files unique key, §5.26 pinning a GPU |
+| New image of a built-in engine | **Add it as a VERSION of that built-in backend, not a new backend.** Only non-built-in engines (bge, visual-embedding, pyannote, your own service) get a custom backend. Version names must end in `-custom`, and the version must also exist in the runner catalog (`GET /v2/runner-override-entries`) or the scheduler reports `does not support backend version` |
 | Start/stop / params | §5.1 semantics, §5.2 never echo the whole object, §5.20 PUT locator, §5.33 edits don't rebuild |
 | Data semantics | §5.5 workers have no tag, §5.6 `/v1` ≠ `/v2`, §5.8 pagination, §5.9 perPage=0, §5.10 sort_by whitelist, §5.11 no name filter, §5.17 where `state` lives, §5.18 three envelope shapes, §5.21 principal filtering, §5.22 dashboard all-zero |
 | Logs & metrics | §5.12 dashboard is 302, §5.13 usage needs dates, §5.14 logs are plain text, §5.30 logs/download is a ZIP |

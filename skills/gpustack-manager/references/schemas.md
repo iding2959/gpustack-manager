@@ -251,6 +251,24 @@ v2.3.1 的 `components.schemas` 从 278 增至 451（+173）。新增里真正�
 
 常见 `known_keys`：`topology.gpustack.ai/accelerator-domain`（NVLink/HCCS/UB 域，需手工填）、`nvidia.com/gpu.clique`（驱动写入）、`network.topology.nvidia.com/accelerator`、`accelerator.topograph.run/domain`。`[openapi]` `[实测]`
 
+### 3.10.8 InferenceBackendPublic / VersionConfig（后端与版本）
+
+`GET /v2/inference-backends` 的元素。**版本配置就是「镜像 + 入口 + 执行命令」三件套**，UI 的「编辑后端 → 添加版本」写的就是它。
+
+| 字段 | 说明 |
+|---|---|
+| `id` `backend_name` `is_built_in` `enabled` | 身份；内置四个是 `vLLM` / `SGLang` / `MindIE` / `VoxBox`，其余都是 `*-custom` |
+| `backend_source` | `built_in` / `custom` |
+| `default_version` | 不传 `--backend-version` 时用它 |
+| `default_backend_param` / `default_run_command` / `default_entrypoint` | 后端级默认值 |
+| `version_configs` | `{版本名: VersionConfig}`，**版本名必须 `-custom` 结尾**（内置后端同样规则，否则 400） |
+
+`VersionConfig`：`image_name`、`run_command`（执行命令模板，端口等靠变量注入）、`entrypoint`（覆盖镜像入口，vLLM 家族填 `vllm serve`）、`custom_framework`（cuda / rocm / cann / dtk…，要与 worker 加速器一致）、`env`、`built_in_frameworks`（内置版本非空，带了它 `run_command` 不生效）、`source_name` / `source_type`。
+
+模板变量：`{{model_path}}` `{{worker_ip}}` `{{port}}` `{{model_name}}` `{{gpu_count}}` `{{gpu_ids}}` `{{env.XXX}}`。
+
+**版本名 ≠ 镜像名 ≠ 目录条目**：后端里叫 `qwen4-custom`，runner 目录里通常登记成上游版本号 `qwen4`，调度时按 `service × service_version` 匹配——对不上就把 worker 过滤掉（`pitfalls.md` §5.36）。
+
 ### 3.10.7 未启用的新能力（只备查，端点默认 404）
 
 | schema | 用途 |
@@ -265,7 +283,7 @@ v2.3.1 的 `components.schemas` 从 278 增至 451（+173）。新增里真正�
 
 ---
 
-**统计**：本文件覆盖 10 个核心 schema 摘要 + 7 组 v2.3.1 新增 schema + 17 个枚举 + 1 张实例状态机。
+**统计**：本文件覆盖 10 个核心 schema 摘要 + 8 组 v2.3.1 新增 schema（含 InferenceBackend / VersionConfig）+ 17 个枚举 + 1 张实例状态机。
 
 ## categories：UI 板块归属（自动推断，经常错）
 

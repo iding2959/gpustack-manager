@@ -126,6 +126,8 @@ OpenAPI 声明 4 种 security scheme，所有 `/v2/*`、`/v1/*`（除探针与�
 | 模型版本 / 回滚（2.3.1） | `GET /v2/models/{id}/revisions[/{revision}]` `POST /v2/models/{id}/rollback` |
 | 模型实例 | `GET /v2/model-instances[/{id}]` `GET /v2/model-instances/{id}/logs` `GET /v2/models/{id}/instances` |
 | 路由 / 后端 / 模型文件 | `GET/POST /v2/model-routes` `GET /v2/inference-backends` `GET /v2/model-files` |
+| 后端与版本 | `GET/POST /v2/inference-backends` `GET/PUT/DELETE /v2/inference-backends/{id}`（PUT 必须带 `backend_name` + 全量 `version_configs`） |
+| runner 目录 | `GET /v2/runner-override-entries?perPage=500`（生效目录）`GET/PUT /v2/ota-sources/built-in-backend`（**custom 只收 `source_type=url`**）`POST /v2/ota-sources/built-in-backend/reload` |
 | 概览 / 用量 | `GET /v2/dashboard` `GET /v2/usage/summary?start_date=&end_date=` `GET /v2/usage/meta` |
 | 拓扑 / worker 标签（2.3.1） | `GET /v2/clusters/{id}/topology` `GET /v2/workers/label-options` |
 | OpenAI 兼容 | `POST /v1/chat/completions` `POST /v1/embeddings` `GET /v1/models` |
